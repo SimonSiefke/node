@@ -1,1 +1,1 @@
-parallel/test-net-* sequential/test-net-* parallel/test-tls-* parallel/test-abort* parallel/test-http-*
+parallel/test-domain* sequential/test-domain* parallel/test-repl* parallel/test-process-* parallel/test-uncaught* abort/test-*domain*

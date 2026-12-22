@@ -1,111 +1,149 @@
-diff --git a/lib/net.js b/lib/net.js
-index 6c9454d58f62..7a73405f4fbd 100644
---- a/lib/net.js
-+++ b/lib/net.js
-@@ -2245,19 +2245,12 @@ function afterConnect(status, handle, req, readable, writable) {
+diff --git a/lib/domain.js b/lib/domain.js
+index caf97983b8f8..52691ed88ff8 100644
+--- a/lib/domain.js
++++ b/lib/domain.js
+@@ -37,7 +37,7 @@ const {
+   FunctionPrototypeCall,
+   ObjectDefineProperty,
+   ReflectApply,
+-  SafeSet,
++  Symbol,
+ } = primordials;
  
- function addClientAbortSignalOption(self, options) {
-   validateAbortSignal(options.signal, 'options.signal');
--  const { signal } = options;
--  let disposable;
+ const EventEmitter = require('events');
+@@ -134,10 +134,13 @@ ObjectDefineProperty(exports, '_stack', {
+ let currentDomain = null;
+ let currentStack = null;  // The stack at the time of the current sync operation
  
--  function onAbort() {
--    disposable?.[SymbolDispose]();
--    self._aborted = true;
--  }
--
--  if (isAborted(signal)) {
--    process.nextTick(onAbort);
--  } else {
-+  // A signal that is aborted later destroys the socket through the abort
-+  // handler of the stream, which also ends the connection attempts.
-+  if (isAborted(options.signal)) {
-     process.nextTick(() => {
--      disposable = addAbortAlgorithmDisposable(signal, onAbort);
-+      self._aborted = true;
-     });
+-// Track all domains that have error listeners. This is needed because async
++// Count the domains that have error listeners. This is needed because async
+ // callbacks may fire with a domain context even when the domain is not on the
+ // current stack. We install the exception handler when ANY domain has listeners.
+-const domainsWithListeners = new SafeSet();
++// This is only a number, so that a domain that is no longer used can be garbage
++// collected while it still has error listeners.
++let domainsWithListeners = 0;
++const kHasErrorListener = Symbol('kHasErrorListener');
+ 
+ // The domain exception handler - only installed when a domain with error listeners
+ // exists. This allows uncaughtException event to fire when no handler.
+@@ -216,7 +219,7 @@ function uninstallExceptionHandler() {
+ 
+ function updateExceptionCapture() {
+   // Install exception handler if ANY domain has error listeners
+-  if (domainsWithListeners.size > 0) {
++  if (domainsWithListeners > 0) {
+     installExceptionHandler();
+   } else {
+     uninstallExceptionHandler();
+@@ -227,7 +230,10 @@ function updateExceptionCapture() {
+ // 'newListener' is called BEFORE listener is added, so count is still 0
+ function domainNewListener(type) {
+   if (type === 'error') {
+-    domainsWithListeners.add(this);
++    if (!this[kHasErrorListener]) {
++      this[kHasErrorListener] = true;
++      domainsWithListeners++;
++    }
+     updateExceptionCapture();
    }
  }
-diff --git a/test/parallel/test-net-connect-signal-cleanup.js b/test/parallel/test-net-connect-signal-cleanup.js
+@@ -236,7 +242,10 @@ function domainNewListener(type) {
+ // 'removeListener' is called AFTER listener is removed, so count reflects new state
+ function domainRemoveListener(type) {
+   if (type === 'error' && this.listenerCount('error') === 0) {
+-    domainsWithListeners.delete(this);
++    if (this[kHasErrorListener]) {
++      this[kHasErrorListener] = false;
++      domainsWithListeners--;
++    }
+     updateExceptionCapture();
+   }
+ }
+@@ -280,6 +289,12 @@ class Domain extends EventEmitter {
+ 
+     this.members = [];
+ 
++    ObjectDefineProperty(this, kHasErrorListener, {
++      __proto__: null,
++      value: false,
++      writable: true,
++    });
++
+     this.on('newListener', domainNewListener);
+     this.on('removeListener', domainRemoveListener);
+   }
+diff --git a/test/parallel/test-domain-error-listener-gc.js b/test/parallel/test-domain-error-listener-gc.js
 new file mode 100644
-index 000000000000..f93f11b07ea1
+index 000000000000..88396c46ab15
 --- /dev/null
-+++ b/test/parallel/test-net-connect-signal-cleanup.js
-@@ -0,0 +1,77 @@
-+// Flags: --expose-internals
++++ b/test/parallel/test-domain-error-listener-gc.js
+@@ -0,0 +1,68 @@
++// Flags: --expose-gc
 +'use strict';
 +
 +const common = require('../common');
 +const assert = require('assert');
-+const net = require('net');
-+const { getAbortAlgorithmCount } = require('internal/abort_controller');
++const domain = require('domain');
++const { setImmediate: nextTurn } = require('timers/promises');
++const { gcUntil } = require('../common/gc');
 +
-+// A closed socket must not stay registered on the signal.
-+const server = net.createServer((socket) => {
-+  socket.on('error', () => {});
-+  socket.resume();
-+});
++const hasExceptionHandler = () => process.hasUncaughtExceptionCaptureCallback();
 +
-+function checkCleanup(signal, socket, callback) {
-+  socket.on('close', common.mustCall(() => {
-+    // The stream implementation removes its own listener on 'close' as well.
-+    setImmediate(common.mustCall(() => {
-+      assert.strictEqual(getAbortAlgorithmCount(signal), 0);
-+      callback();
++// The exception handler is installed while a domain has an 'error' listener.
++{
++  const a = domain.create();
++  const b = domain.create();
++  const listener = common.mustNotCall();
++  assert.strictEqual(hasExceptionHandler(), false);
++  a.on('error', listener);
++  a.on('error', listener);
++  b.once('error', listener);
++  a.removeListener('error', listener);
++  b.removeListener('error', listener);
++  assert.strictEqual(hasExceptionHandler(), true);
++  a.removeListener('error', listener);
++  assert.strictEqual(hasExceptionHandler(), false);
++  a.on('error', listener);
++  assert.strictEqual(hasExceptionHandler(), true);
++  a.removeAllListeners('error');
++  assert.strictEqual(hasExceptionHandler(), false);
++}
++
++// A domain with an 'error' listener can be collected once it is unused.
++function createUnusedDomain() {
++  const d = domain.create();
++  d.on('error', common.mustNotCall());
++  d.run(() => {});
++  return new WeakRef(d);
++}
++
++// A domain that is only referenced by a pending callback still handles errors.
++function createPendingDomain() {
++  const d = domain.create();
++  d.on('error', common.mustCall((err) => {
++    assert.strictEqual(err.message, 'expected');
++  }));
++  const { promise, resolve } = Promise.withResolvers();
++  d.run(() => {
++    promise.then(common.mustCall(() => {
++      process.nextTick(() => {
++        throw new Error('expected');
++      });
 +    }));
-+  }));
++  });
++  return { ref: new WeakRef(d), resolve };
 +}
 +
-+function testConnected(callback) {
-+  const { signal } = new AbortController();
-+  const socket = net.connect({ port: server.address().port, host: '127.0.0.1', signal });
-+  checkCleanup(signal, socket, callback);
-+  socket.on('connect', common.mustCall(() => {
-+    assert.notStrictEqual(getAbortAlgorithmCount(signal), 0);
-+    socket.destroy();
-+  }));
-+}
++(async () => {
++  const unused = createUnusedDomain();
++  await gcUntil('domain is collected', () => unused.deref() === undefined);
 +
-+function testDestroyedImmediately(callback) {
-+  const { signal } = new AbortController();
-+  const socket = net.connect({ port: server.address().port, host: '127.0.0.1', signal });
-+  checkCleanup(signal, socket, callback);
-+  socket.destroy();
-+}
-+
-+// An aborted socket can be connected again to a host with several addresses.
-+function testReconnectAfterAbort(callback) {
-+  const controller = new AbortController();
-+  const options = {
-+    port: server.address().port,
-+    host: 'example.org',
-+    autoSelectFamily: true,
-+    lookup: common.mustCall((hostname, options, cb) => {
-+      process.nextTick(cb, null, [
-+        { address: '127.0.0.1', family: 4 },
-+        { address: '::1', family: 6 },
-+      ]);
-+    }, 2),
-+  };
-+  const socket = net.connect({ ...options, signal: controller.signal });
-+  socket.on('error', common.mustCall((err) => {
-+    assert.strictEqual(err.name, 'AbortError');
-+  }));
-+  socket.once('connect', common.mustCall(() => controller.abort()));
-+  socket.once('close', common.mustCall(() => {
-+    socket.connect(options, common.mustCall(() => {
-+      socket.destroy();
-+      callback();
-+    }));
-+  }));
-+}
-+
-+server.listen(0, '127.0.0.1', common.mustCall(() => {
-+  // Without a connection, the process ends and the missing calls are reported.
-+  server.unref();
-+  testConnected(common.mustCall(() => {
-+    testDestroyedImmediately(common.mustCall(() => {
-+      testReconnectAfterAbort(common.mustCall(() => server.close()));
-+    }));
-+  }));
-+}));
++  const pending = createPendingDomain();
++  for (let i = 0; i < 3; i++) {
++    await nextTurn();
++    global.gc();
++  }
++  assert.notStrictEqual(pending.ref.deref(), undefined);
++  pending.resolve();
++})().then(common.mustCall());
