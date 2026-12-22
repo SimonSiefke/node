@@ -75,10 +75,10 @@ index caf97983b8f8..52691ed88ff8 100644
    }
 diff --git a/test/parallel/test-domain-error-listener-gc.js b/test/parallel/test-domain-error-listener-gc.js
 new file mode 100644
-index 000000000000..88396c46ab15
+index 000000000000..33959512c755
 --- /dev/null
 +++ b/test/parallel/test-domain-error-listener-gc.js
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,67 @@
 +// Flags: --expose-gc
 +'use strict';
 +
@@ -125,13 +125,12 @@ index 000000000000..88396c46ab15
 +    assert.strictEqual(err.message, 'expected');
 +  }));
 +  const { promise, resolve } = Promise.withResolvers();
-+  d.run(() => {
-+    promise.then(common.mustCall(() => {
-+      process.nextTick(() => {
-+        throw new Error('expected');
-+      });
-+    }));
-+  });
++  d.run(common.mustCall(async () => {
++    await promise;
++    process.nextTick(() => {
++      throw new Error('expected');
++    });
++  }));
 +  return { ref: new WeakRef(d), resolve };
 +}
 +
