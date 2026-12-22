@@ -1,0 +1,500 @@
+diff --git a/src/node_sqlite.cc b/src/node_sqlite.cc
+index c807cfcc9177..be413d15652c 100644
+--- a/src/node_sqlite.cc
++++ b/src/node_sqlite.cc
+@@ -63,6 +63,7 @@ using v8::Null;
+ using v8::Number;
+ using v8::Object;
+ using v8::ObjectTemplate;
++using v8::Private;
+ using v8::Promise;
+ using v8::PropertyCallbackInfo;
+ using v8::PropertyHandlerFlags;
+@@ -425,6 +426,48 @@ inline MaybeLocal<Value> NullableSQLiteStringToValue(Isolate* isolate,
+       .As<Value>();
+ }
+ 
++OwnedValue::OwnedValue(BaseObject* owner, int field, Local<Value> value) {
++  if (value.IsEmpty()) return;
++  Environment* env = owner->env();
++  Isolate* isolate = env->isolate();
++  value_.Reset(isolate, value);
++  // Primitives cannot reach the owner, so a strong handle is fine for them.
++  if (!value->IsObject()) return;
++
++  Local<Object> values;
++  Local<Value> field_value =
++      owner->object()->GetInternalField(field).As<Value>();
++  if (field_value->IsObject()) {
++    values = field_value.As<Object>();
++  } else {
++    values = Object::New(isolate, Null(isolate), nullptr, nullptr, 0);
++    owner->object()->SetInternalField(field, values);
++  }
++  Local<Private> key = Private::New(isolate);
++  // This only fails when execution is terminating. Keep the strong handle then.
++  if (values->SetPrivate(env->context(), key, value).IsNothing()) return;
++  owner_ = BaseObjectWeakPtr<BaseObject>(owner);
++  field_ = field;
++  key_.Reset(isolate, key);
++  value_.SetWeak();
++}
++
++OwnedValue::~OwnedValue() {
++  BaseObject* owner = owner_.get();
++  // The handle of the owner is empty when the owner is being garbage collected.
++  // The JavaScript heap must not be used then, and the value is going away
++  // together with the owner anyway.
++  if (owner == nullptr || owner->persistent().IsEmpty() ||
++      !owner->env()->can_call_into_js()) {
++    return;
++  }
++  Isolate* isolate = owner->env()->isolate();
++  HandleScope handle_scope(isolate);
++  Local<Value> values = owner->object()->GetInternalField(field_).As<Value>();
++  USE(values.As<Object>()->DeletePrivate(owner->env()->context(),
++                                         key_.Get(isolate)));
++}
++
+ class CustomAggregate {
+  public:
+   explicit CustomAggregate(Environment* env,
+@@ -437,10 +480,10 @@ class CustomAggregate {
+       : env_(env),
+         db_(std::move(db)),
+         use_bigint_args_(use_bigint_args),
+-        start_(env->isolate(), start),
+-        step_fn_(env->isolate(), step_fn),
+-        inverse_fn_(env->isolate(), inverse_fn),
+-        result_fn_(env->isolate(), result_fn) {
++        start_(db_.get(), Database::kOwnedValues, start),
++        step_fn_(db_.get(), Database::kOwnedValues, step_fn),
++        inverse_fn_(db_.get(), Database::kOwnedValues, inverse_fn),
++        result_fn_(db_.get(), Database::kOwnedValues, result_fn) {
+     db_->user_defined_functions_.insert(this);
+   }
+ 
+@@ -474,7 +517,7 @@ class CustomAggregate {
+   static inline void xStepBase(sqlite3_context* ctx,
+                                int argc,
+                                sqlite3_value** argv,
+-                               Global<Function> CustomAggregate::*mptr) {
++                               OwnedValue CustomAggregate::*mptr) {
+     CustomAggregate* self =
+         static_cast<CustomAggregate*>(sqlite3_user_data(ctx));
+     CallbackDepthGuard guard(self->db_.get());
+@@ -517,6 +560,7 @@ class CustomAggregate {
+     Local<Value> ret;
+     if (!(self->*mptr)
+              .Get(isolate)
++             .As<Function>()
+              ->Call(env->context(), recv, argc + 1, js_argv.data())
+              .ToLocal(&ret)) {
+       self->db_->SetIgnoreNextSQLiteError(true);
+@@ -535,6 +579,12 @@ class CustomAggregate {
+   static inline void xValueBase(sqlite3_context* ctx, bool is_final) {
+     CustomAggregate* self =
+         static_cast<CustomAggregate*>(sqlite3_user_data(ctx));
++    // SQLite finishes the aggregates of an unfinished query when its statement
++    // is finalized. JavaScript cannot run when that happens in a destructor.
++    if (!self->db_ || self->db_->IsInDestructor()) {
++      if (is_final) DestroyAggregateData(ctx);
++      return;
++    }
+     CallbackDepthGuard guard(self->db_.get());
+     Environment* env = self->env_;
+     Isolate* isolate = env->isolate();
+@@ -554,7 +604,7 @@ class CustomAggregate {
+     Local<Value> result;
+     if (!self->result_fn_.IsEmpty()) {
+       Local<Function> fn =
+-          Local<Function>::New(env->isolate(), self->result_fn_);
++          self->result_fn_.Get(isolate).As<Function>();
+       Local<Value> js_arg[] = {Local<Value>::New(isolate, agg->value)};
+ 
+       if (!fn->Call(env->context(), Null(isolate), 1, js_arg)
+@@ -580,9 +630,8 @@ class CustomAggregate {
+ 
+   static void DestroyAggregateData(sqlite3_context* ctx) {
+     aggregate_data* agg = static_cast<aggregate_data*>(
+-        sqlite3_aggregate_context(ctx, sizeof(aggregate_data)));
+-    CHECK(agg->initialized);
+-    agg->value.Reset();
++        sqlite3_aggregate_context(ctx, 0));
++    if (agg != nullptr) agg->value.Reset();
+   }
+ 
+   aggregate_data* GetAggregate(sqlite3_context* ctx) {
+@@ -590,7 +639,7 @@ class CustomAggregate {
+         sqlite3_aggregate_context(ctx, sizeof(aggregate_data)));
+     if (!agg->initialized) {
+       Isolate* isolate = env_->isolate();
+-      Local<Value> start_v = Local<Value>::New(isolate, start_);
++      Local<Value> start_v = start_.Get(isolate);
+       if (start_v->IsFunction()) {
+         auto fn = start_v.As<Function>();
+         MaybeLocal<Value> retval =
+@@ -616,10 +665,10 @@ class CustomAggregate {
+   Environment* env_;
+   BaseObjectWeakPtr<Database> db_;
+   bool use_bigint_args_;
+-  Global<Value> start_;
+-  Global<Function> step_fn_;
+-  Global<Function> inverse_fn_;
+-  Global<Function> result_fn_;
++  OwnedValue start_;
++  OwnedValue step_fn_;
++  OwnedValue inverse_fn_;
++  OwnedValue result_fn_;
+ };
+ 
+ class BackupJob : public ThreadPoolWork {
+@@ -815,8 +864,8 @@ UserDefinedFunction::UserDefinedFunction(Environment* env,
+                                          BaseObjectWeakPtr<Database> db,
+                                          bool use_bigint_args)
+     : env_(env),
+-      fn_(env->isolate(), fn),
+       db_(std::move(db)),
++      fn_(db_.get(), Database::kOwnedValues, fn),
+       use_bigint_args_(use_bigint_args) {
+   db_->user_defined_functions_.insert(this);
+ }
+@@ -834,7 +883,7 @@ void UserDefinedFunction::xFunc(sqlite3_context* ctx,
+   Environment* env = self->env_;
+   Isolate* isolate = env->isolate();
+   auto recv = Undefined(isolate);
+-  auto fn = self->fn_.Get(isolate);
++  auto fn = self->fn_.Get(isolate).As<Function>();
+   LocalVector<Value> js_argv(isolate);
+   js_argv.reserve(argc);
+ 
+@@ -1073,7 +1122,7 @@ VirtualTableModule::VirtualTableModule(Environment* env,
+                                        bool direct_only)
+     : env_(env),
+       db_(std::move(db)),
+-      rows_fn_(env->isolate(), rows_fn),
++      rows_fn_(db_.get(), Database::kOwnedValues, rows_fn),
+       schema_sql_(std::move(schema_sql)),
+       num_columns_(num_columns),
+       hidden_col_indices_(std::move(hidden_col_indices)),
+@@ -1405,7 +1454,7 @@ int VirtualTableModule::xFilter(sqlite3_vtab_cursor* pCursor,
+ 
+   // Call the rows() function.
+   auto recv = Undefined(isolate);
+-  auto fn = mod->rows_fn_.Get(isolate);
++  auto fn = mod->rows_fn_.Get(isolate).As<Function>();
+   MaybeLocal<Value> retval =
+       fn->Call(env->context(), recv, js_args.size(), js_args.data());
+   Local<Value> result;
+@@ -3585,7 +3634,8 @@ Statement::Statement(Environment* env,
+                      Local<Object> object,
+                      BaseObjectPtr<Database> db,
+                      StatementPtr stmt)
+-    : BaseObject(env, object), db_(std::move(db)), statement_(std::move(stmt)) {
++    : BaseObject(env, object), db_(db.get()), statement_(std::move(stmt)) {
++  object->SetInternalField(kDatabaseObject, db_->object());
+   db_->TrackStatement(this);
+   MakeWeak();
+   use_big_ints_ = db_->use_big_ints();
+@@ -3600,6 +3650,8 @@ Statement::~Statement() {
+   // Runs from a garbage collection callback, so finalizing the statement here
+   // must not reach back into JavaScript. The scope has to live here rather than
+   // in Close(), which is shared with the JS-facing close() and dispose().
++  // A database that is destroyed first has already finalized the statement.
++  if (!db_) return;
+   DestructorScope destructor_scope(db_.get());
+   Close();
+ }
+@@ -4719,7 +4771,7 @@ BaseObjectPtr<Statement> SQLTagStore::PrepareStatement(
+ 
+   BaseObjectPtr<Statement> stmt = nullptr;
+   if (session->sql_tags_.Exists(sql)) {
+-    stmt = session->sql_tags_.Get(sql);
++    stmt.reset(session->sql_tags_.Get(sql)->stmt.get());
+     if (stmt->IsFinalized()) {
+       session->sql_tags_.Erase(sql);
+       stmt = nullptr;
+@@ -4756,7 +4808,8 @@ BaseObjectPtr<Statement> SQLTagStore::PrepareStatement(
+       return BaseObjectPtr<Statement>();
+     }
+ 
+-    session->sql_tags_.Put(sql, stmt_obj);
++    session->sql_tags_.Put(
++        sql, std::make_shared<CachedStatement>(session, stmt_obj.get()));
+     stmt = stmt_obj;
+   }
+ 
+@@ -4837,7 +4890,8 @@ BaseObjectPtr<Statement> Statement::Create(Environment* env,
+ StatementIterator::StatementIterator(Environment* env,
+                                      Local<Object> object,
+                                      BaseObjectPtr<Statement> stmt)
+-    : BaseObject(env, object), stmt_(std::move(stmt)) {
++    : BaseObject(env, object), stmt_(stmt.get()) {
++  object->SetInternalField(kStatementObject, stmt_->object());
+   MakeWeak();
+   done_ = false;
+   statement_reset_generation_ = stmt_->reset_generation_;
+@@ -5002,7 +5056,8 @@ Session::Session(Environment* env,
+                  SessionPtr session)
+     : BaseObject(env, object),
+       session_(std::move(session)),
+-      database_(std::move(database)) {
++      database_(database.get()) {
++  object->SetInternalField(kDatabaseObject, database_->object());
+   database_->sessions_.insert(this);
+   MakeWeak();
+ }
+diff --git a/src/node_sqlite.h b/src/node_sqlite.h
+index bdcd8c985446..2c7520e3a0f3 100644
+--- a/src/node_sqlite.h
++++ b/src/node_sqlite.h
+@@ -228,11 +228,38 @@ class BindingData : public BaseObject {
+   static void RegisterExternalReferences(ExternalReferenceRegistry* registry);
+ };
+ 
++// Keeps a JavaScript value alive for as long as the JavaScript object of `owner`
++// is alive, or until this object is destroyed. A strong handle would also keep
++// `owner` alive when the value can reach it, for example a user-defined function
++// that uses its own database. The value is stored on the object of `owner`
++// instead, in the internal field `field`, where the garbage collector can see
++// the whole cycle.
++class OwnedValue {
++ public:
++  OwnedValue() = default;
++  OwnedValue(BaseObject* owner, int field, v8::Local<v8::Value> value);
++  ~OwnedValue();
++  OwnedValue(const OwnedValue&) = delete;
++  OwnedValue& operator=(const OwnedValue&) = delete;
++
++  bool IsEmpty() const { return value_.IsEmpty(); }
++  v8::Local<v8::Value> Get(v8::Isolate* isolate) const {
++    return value_.Get(isolate);
++  }
++
++ private:
++  BaseObjectWeakPtr<BaseObject> owner_;
++  int field_ = 0;
++  v8::Global<v8::Private> key_;
++  v8::Global<v8::Value> value_;
++};
++
+ class Database : public BaseObject {
+  public:
+   enum InternalFields {
+     kAuthorizerCallback = BaseObject::kInternalFieldCount,
+     kLimitsObject,
++    kOwnedValues,
+     kInternalFieldCount
+   };
+ 
+@@ -395,6 +422,11 @@ class Database : public BaseObject {
+ 
+ class Statement : public BaseObject {
+  public:
++  enum InternalFields {
++    kDatabaseObject = BaseObject::kInternalFieldCount,
++    kInternalFieldCount
++  };
++
+   Statement(Environment* env,
+             v8::Local<v8::Object> object,
+             BaseObjectPtr<Database> db,
+@@ -439,7 +471,8 @@ class Statement : public BaseObject {
+  private:
+   ~Statement() override;
+   void Close();
+-  BaseObjectPtr<Database> db_;
++  // The database is kept alive by kDatabaseObject.
++  BaseObjectWeakPtr<Database> db_;
+   StatementPtr statement_;
+   bool return_arrays_ = false;
+   bool use_big_ints_;
+@@ -464,6 +497,11 @@ class Statement : public BaseObject {
+ 
+ class StatementIterator : public BaseObject {
+  public:
++  enum InternalFields {
++    kStatementObject = BaseObject::kInternalFieldCount,
++    kInternalFieldCount
++  };
++
+   StatementIterator(Environment* env,
+                     v8::Local<v8::Object> object,
+                     BaseObjectPtr<Statement> stmt);
+@@ -480,7 +518,8 @@ class StatementIterator : public BaseObject {
+ 
+  private:
+   ~StatementIterator() override;
+-  BaseObjectPtr<Statement> stmt_;
++  // The statement is kept alive by kStatementObject.
++  BaseObjectWeakPtr<Statement> stmt_;
+   bool done_;
+   uint64_t statement_reset_generation_;
+ };
+@@ -489,6 +528,11 @@ using Sqlite3ChangesetGenFunc = int (*)(sqlite3_session*, int*, void**);
+ 
+ class Session : public BaseObject {
+  public:
++  enum InternalFields {
++    kDatabaseObject = BaseObject::kInternalFieldCount,
++    kInternalFieldCount
++  };
++
+   Session(Environment* env,
+           v8::Local<v8::Object> object,
+           BaseObjectPtr<Database> database,
+@@ -511,7 +555,8 @@ class Session : public BaseObject {
+  private:
+   void Delete();
+   SessionPtr session_;
+-  BaseObjectPtr<Database> database_;  // The Parent Database
++  // The parent database, which is kept alive by kDatabaseObject.
++  BaseObjectWeakPtr<Database> database_;
+   bool is_generating_changeset_ = false;
+ 
+   friend class Database;
+@@ -521,6 +566,7 @@ class SQLTagStore : public BaseObject {
+  public:
+   enum InternalFields {
+     kDatabaseObject = BaseObject::kInternalFieldCount,
++    kOwnedValues,
+     kInternalFieldCount
+   };
+ 
+@@ -561,7 +607,13 @@ class SQLTagStore : public BaseObject {
+       const v8::FunctionCallbackInfo<v8::Value>& args,
+       BaseObjectPtr<Statement>* out);
+   BaseObjectWeakPtr<Database> database_;
+-  LRUCache<std::string, BaseObjectPtr<Statement>> sql_tags_;
++  struct CachedStatement {
++    CachedStatement(SQLTagStore* store, Statement* statement)
++        : stmt(statement), object(store, kOwnedValues, statement->object()) {}
++    BaseObjectWeakPtr<Statement> stmt;
++    OwnedValue object;
++  };
++  LRUCache<std::string, std::shared_ptr<CachedStatement>> sql_tags_;
+   friend class StatementExecutionHelper;
+ };
+ 
+@@ -652,8 +704,8 @@ class UserDefinedFunction {
+ 
+  private:
+   Environment* env_;
+-  v8::Global<v8::Function> fn_;
+   BaseObjectWeakPtr<Database> db_;
++  OwnedValue fn_;
+   bool use_bigint_args_;
+ };
+ 
+@@ -766,7 +818,7 @@ class VirtualTableModule {
+ 
+   Environment* env_;
+   BaseObjectWeakPtr<Database> db_;
+-  v8::Global<v8::Function> rows_fn_;
++  OwnedValue rows_fn_;
+   std::string schema_sql_;
+   int num_columns_;
+   std::vector<int> hidden_col_indices_;
+diff --git a/test/parallel/test-sqlite-gc.js b/test/parallel/test-sqlite-gc.js
+new file mode 100644
+index 000000000000..eb0260ebc68f
+--- /dev/null
++++ b/test/parallel/test-sqlite-gc.js
+@@ -0,0 +1,97 @@
++// Flags: --expose-gc
++'use strict';
++
++// A database that is no longer used must be garbage collected, even when
++// objects that belong to it lead back to it.
++
++const { skipIfSQLiteMissing } = require('../common');
++skipIfSQLiteMissing();
++const { gcUntil } = require('../common/gc');
++const assert = require('node:assert');
++const { test } = require('node:test');
++const { Database } = require('node:sqlite');
++
++const cases = {
++  'function': (db) => db.function('f', () => db),
++  'replaced function': (db) => {
++    db.function('f', () => db);
++    db.function('f', () => db);
++  },
++  'aggregate': (db) => db.aggregate('a', {
++    start: () => db,
++    step: () => db,
++    inverse: () => db,
++    result: () => db,
++  }),
++  'module': (db) => db.createModule('m', {
++    columns: [{ name: 'a', type: 'INTEGER' }],
++    *rows() { yield [db ? 1 : 0]; },
++  }),
++  'statement': (db) => { db.statement = db.prepare('SELECT 1'); },
++  'function using a statement': (db) => {
++    const statement = db.prepare('SELECT 1');
++    db.function('f', () => statement.get());
++  },
++  'iterator': (db) => {
++    db.iterator = db.prepare('SELECT 1 UNION SELECT 2').iterate();
++    db.iterator.next();
++  },
++  'session': (db) => { db.session = db.createSession(); },
++  'tag store': (db) => {
++    db.store = db.createTagStore();
++    db.row = db.store.get`SELECT 1`;
++  },
++};
++
++for (const [name, setup] of Object.entries(cases)) {
++  test(`collects a database with a ${name}`, async () => {
++    const refs = [];
++    for (let i = 0; i < 10; i++) {
++      const db = new Database(':memory:');
++      setup(db);
++      refs.push(new WeakRef(db));
++    }
++    // The last database can still be referenced from the stack.
++    await gcUntil(name, () => refs.filter((ref) => ref.deref()).length <= 1);
++  });
++}
++
++test('keeps callbacks while the database is in use', () => {
++  const db = new Database(':memory:');
++  db.function('f', () => 1);
++  db.function('f', () => 2);
++  db.aggregate('a', { start: () => 10, step: (sum, value) => sum + value });
++  db.createModule('m', {
++    columns: [{ name: 'a', type: 'INTEGER' }],
++    *rows() { yield [3]; },
++  });
++  const store = db.createTagStore(1);
++  assert.strictEqual(store.get`SELECT 1 AS value`.value, 1);
++  assert.strictEqual(store.get`SELECT 2 AS value`.value, 2);
++  for (let i = 0; i < 5; i++) globalThis.gc();
++  assert.strictEqual(db.prepare('SELECT f() AS value').get().value, 2);
++  assert.strictEqual(db.prepare('SELECT a(5) AS value').get().value, 15);
++  assert.strictEqual(db.prepare('SELECT a AS value FROM m').get().value, 3);
++  assert.strictEqual(store.get`SELECT 2 AS value`.value, 2);
++});
++
++test('keeps the database while a statement or an iterator is in use', () => {
++  const statement = new Database(':memory:').prepare('SELECT 1 AS value');
++  const iterator = new Database(':memory:').prepare('SELECT 1 AS value').iterate();
++  for (let i = 0; i < 5; i++) globalThis.gc();
++  assert.strictEqual(statement.get().value, 1);
++  assert.strictEqual(iterator.next().value.value, 1);
++});
++
++test('collects an unfinished aggregate query', async () => {
++  const refs = [];
++  for (let i = 0; i < 10; i++) {
++    const db = new Database(':memory:');
++    db.exec('CREATE TABLE t (a); INSERT INTO t VALUES (1), (1), (2), (2)');
++    db.aggregate('a', { start: 0, step: (sum, value) => sum + value, result: () => (db ? 1 : 0) });
++    const iterator = db.prepare('SELECT a(a) FROM t GROUP BY a').iterate();
++    iterator.next();
++    refs.push(new WeakRef(db));
++  }
++  await gcUntil('unfinished', () => refs.filter((ref) => ref.deref()).length <= 1);
++});
