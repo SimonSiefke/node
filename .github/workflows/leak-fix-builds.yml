@@ -1,0 +1,102 @@
+name: Leak fix builds
+
+# Builds Node.js once and then relinks it with each leak fix on its own, so
+# that every fix can be measured separately. Only for this fork.
+
+on:
+  push:
+    branches: [ci/leak-fix-builds]
+
+env:
+  FIXES: child_process net end-of-stream domain
+  CLANG_VERSION: '19'
+  RUSTC_VERSION: '1.88'
+  CC: sccache clang-19
+  CXX: sccache clang++-19
+  SCCACHE_GHA_ENABLED: 'true'
+  SCCACHE_IDLE_TIMEOUT: '0'
+  CARGO_BUILD_RUSTC_WRAPPER: sccache
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Install Clang and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "clang-$CLANG_VERSION" ninja-build
+      - name: Install Rust
+        run: rustup override set "$RUSTC_VERSION"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.15'
+          allow-prereleases: true
+      - uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
+        with:
+          version: v0.19.0
+      - name: Create patches
+        run: |
+          mkdir -p ../patches ../binaries
+          for fix in $FIXES; do
+            git fetch --depth=2 origin "fix/memory-leak-$fix"
+            git diff FETCH_HEAD~1 FETCH_HEAD > "../patches/$fix.patch"
+            git rev-parse FETCH_HEAD > "../binaries/$fix.sha"
+            git apply --check "../patches/$fix.patch"
+          done
+      - name: Build without fixes
+        run: |
+          ./configure --ninja --v8-enable-temporal-support
+          ninja -C out/Release node
+          cp out/Release/node ../binaries/node-baseline
+      - name: Build each fix on its own
+        run: |
+          for fix in $FIXES; do
+            git apply "../patches/$fix.patch"
+            ninja -C out/Release node
+            cp out/Release/node "../binaries/node-$fix"
+            git apply -R "../patches/$fix.patch"
+          done
+      - name: Build all fixes together
+        run: |
+          for fix in $FIXES; do git apply "../patches/$fix.patch"; done
+          ninja -C out/Release node
+          cp out/Release/node ../binaries/node-all
+          cd ../binaries && sha256sum node-* | tee SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: leak-fix-binaries
+          path: ${{ github.workspace }}/../binaries
+      # The checkout contains all new tests here. The baseline must fail them.
+      - name: New tests fail without the fixes
+        run: |
+          for fix in $FIXES; do
+            test=$(git -C . apply --numstat "../patches/$fix.patch" | awk '$3 ~ /^test\// { print $3 }')
+            if python3 tools/test.py --shell "$PWD/../binaries/node-baseline" "${test#test/}"; then
+              echo "::error::$test passes without the fix"; exit 1
+            fi
+          done
+      - name: Related tests with each fix
+        if: always()
+        run: |
+          status=0
+          run() {
+            echo "::group::$1"
+            python3 tools/test.py -j 4 -p actions --flaky-tests=dontcare --shell "$PWD/../binaries/node-$1" "${@:2}" || { status=1; echo "::error::$1 failed"; }
+            echo "::endgroup::"
+          }
+          run child_process 'parallel/test-child-process-*' 'parallel/test-cluster-*'
+          run net 'parallel/test-net-*' 'parallel/test-tls-*' 'parallel/test-http-*' 'parallel/test-https-*'
+          run end-of-stream 'parallel/test-stream*' 'parallel/test-webstreams-*' 'parallel/test-http2-*'
+          run domain 'parallel/test-domain-*' 'parallel/test-async-local-storage-*' 'parallel/test-repl-*'
+          exit $status
+      - name: All parallel tests with all fixes
+        if: always()
+        run: python3 tools/test.py -j 4 -p actions --flaky-tests=dontcare --shell "$PWD/../binaries/node-all" parallel
