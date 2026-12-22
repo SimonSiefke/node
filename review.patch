@@ -28,7 +28,7 @@ index 6c9454d58f62..7a73405f4fbd 100644
  }
 diff --git a/test/parallel/test-net-connect-signal-cleanup.js b/test/parallel/test-net-connect-signal-cleanup.js
 new file mode 100644
-index 000000000000..de89f6994454
+index 000000000000..f93f11b07ea1
 --- /dev/null
 +++ b/test/parallel/test-net-connect-signal-cleanup.js
 @@ -0,0 +1,77 @@
@@ -83,7 +83,7 @@ index 000000000000..de89f6994454
 +    lookup: common.mustCall((hostname, options, cb) => {
 +      process.nextTick(cb, null, [
 +        { address: '127.0.0.1', family: 4 },
-+        { address: '127.0.0.1', family: 4 },
++        { address: '::1', family: 6 },
 +      ]);
 +    }, 2),
 +  };
