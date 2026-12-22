@@ -1,148 +1,247 @@
-diff --git a/lib/domain.js b/lib/domain.js
-index caf97983b8f8..52691ed88ff8 100644
---- a/lib/domain.js
-+++ b/lib/domain.js
-@@ -37,7 +37,7 @@ const {
-   FunctionPrototypeCall,
-   ObjectDefineProperty,
-   ReflectApply,
--  SafeSet,
-+  Symbol,
- } = primordials;
+diff --git a/lib/readline.js b/lib/readline.js
+index f61cec8c869a..5866658466a3 100644
+--- a/lib/readline.js
++++ b/lib/readline.js
+@@ -44,6 +44,9 @@ const promises = require('readline/promises');
  
- const EventEmitter = require('events');
-@@ -134,10 +134,13 @@ ObjectDefineProperty(exports, '_stack', {
- let currentDomain = null;
- let currentStack = null;  // The stack at the time of the current sync operation
+ const {
+   AbortError,
++  codes: {
++    ERR_USE_AFTER_CLOSE,
++  },
+ } = require('internal/errors');
+ const {
+   inspect,
+@@ -146,17 +149,37 @@ Interface.prototype.question = function question(query, options, cb) {
+       return;
+     }
  
--// Track all domains that have error listeners. This is needed because async
-+// Count the domains that have error listeners. This is needed because async
- // callbacks may fire with a domain context even when the domain is not on the
- // current stack. We install the exception handler when ANY domain has listeners.
--const domainsWithListeners = new SafeSet();
-+// This is only a number, so that a domain that is no longer used can be garbage
-+// collected while it still has error listeners.
-+let domainsWithListeners = 0;
-+const kHasErrorListener = Symbol('kHasErrorListener');
- 
- // The domain exception handler - only installed when a domain with error listeners
- // exists. This allows uncaughtException event to fire when no handler.
-@@ -216,7 +219,7 @@ function uninstallExceptionHandler() {
- 
- function updateExceptionCapture() {
-   // Install exception handler if ANY domain has error listeners
--  if (domainsWithListeners.size > 0) {
-+  if (domainsWithListeners > 0) {
-     installExceptionHandler();
-   } else {
-     uninstallExceptionHandler();
-@@ -227,7 +230,10 @@ function updateExceptionCapture() {
- // 'newListener' is called BEFORE listener is added, so count is still 0
- function domainNewListener(type) {
-   if (type === 'error') {
--    domainsWithListeners.add(this);
-+    if (!this[kHasErrorListener]) {
-+      this[kHasErrorListener] = true;
-+      domainsWithListeners++;
++    if (this.closed) {
++      throw new ERR_USE_AFTER_CLOSE('readline');
 +    }
-     updateExceptionCapture();
-   }
- }
-@@ -236,7 +242,10 @@ function domainNewListener(type) {
- // 'removeListener' is called AFTER listener is removed, so count reflects new state
- function domainRemoveListener(type) {
-   if (type === 'error' && this.listenerCount('error') === 0) {
--    domainsWithListeners.delete(this);
-+    if (this[kHasErrorListener]) {
-+      this[kHasErrorListener] = false;
-+      domainsWithListeners--;
-+    }
-     updateExceptionCapture();
-   }
- }
-@@ -280,6 +289,12 @@ class Domain extends EventEmitter {
- 
-     this.members = [];
- 
-+    ObjectDefineProperty(this, kHasErrorListener, {
-+      __proto__: null,
-+      value: false,
-+      writable: true,
-+    });
 +
-     this.on('newListener', domainNewListener);
-     this.on('removeListener', domainRemoveListener);
+     const onAbort = () => {
++      this.removeListener('close', onClose);
+       this[kQuestionCancel]();
+     };
+     addAbortAlgorithmDisposable ??=
+       require('internal/events/abort_listener').addAbortAlgorithmDisposable;
+     const disposable = addAbortAlgorithmDisposable(options.signal, onAbort);
++    const cleanup = () => {
++      this.removeListener('close', onClose);
++      disposable[SymbolDispose]();
++    };
++    // Lines that were already read can still arrive after 'close', and an abort
++    // that closes the interface must cancel the question as well.
++    const onClose = () => process.nextTick(cleanup);
++    this.once('close', onClose);
+     const originalCb = cb;
+     cb = typeof cb === 'function' ? (answer) => {
+-      disposable[SymbolDispose]();
++      cleanup();
+       return originalCb(answer);
+-    } : disposable[SymbolDispose];
++    } : cleanup;
++
++    this[kQuestion](query, cb);
++    if (this[kQuestionCallback] !== cb) {
++      // The question was ignored because another one is pending.
++      cleanup();
++    }
++    return;
    }
-diff --git a/test/parallel/test-domain-error-listener-gc.js b/test/parallel/test-domain-error-listener-gc.js
+ 
+   if (typeof cb === 'function') {
+@@ -178,6 +201,9 @@ Interface.prototype.question[promisify.custom] = function question(query, option
+ 
+     if (options.signal) {
+       validateAbortSignal(options.signal, 'options.signal');
++      if (this.closed) {
++        throw new ERR_USE_AFTER_CLOSE('readline');
++      }
+       const onAbort = () => {
+         reject(new AbortError(undefined, { cause: getAbortReason(options.signal) }));
+       };
+diff --git a/lib/readline/promises.js b/lib/readline/promises.js
+index a8ec9b138502..d32b5b90ac21 100644
+--- a/lib/readline/promises.js
++++ b/lib/readline/promises.js
+@@ -18,6 +18,9 @@ const {
+ 
+ const {
+   AbortError,
++  codes: {
++    ERR_USE_AFTER_CLOSE,
++  },
+ } = require('internal/errors');
+ const { validateAbortSignal } = require('internal/validators');
+ 
+@@ -32,6 +35,7 @@ class Interface extends _Interface {
+   question(query, options = kEmptyObject) {
+     return new Promise((resolve, reject) => {
+       let cb = resolve;
++      let questionReject = reject;
+ 
+       if (options?.signal) {
+         validateAbortSignal(options.signal, 'options.signal');
+@@ -40,6 +44,10 @@ class Interface extends _Interface {
+             new AbortError(undefined, { cause: getAbortReason(options.signal) }));
+         }
+ 
++        if (this.closed) {
++          throw new ERR_USE_AFTER_CLOSE('readline');
++        }
++
+         const onAbort = () => {
+           this[kQuestionCancel]();
+           reject(new AbortError(undefined, { cause: getAbortReason(options.signal) }));
+@@ -52,9 +60,13 @@ class Interface extends _Interface {
+           disposable[SymbolDispose]();
+           resolve(answer);
+         };
++        questionReject = (err) => {
++          disposable[SymbolDispose]();
++          reject(err);
++        };
+       }
+ 
+-      this[kQuestionReject] = reject;
++      this[kQuestionReject] = questionReject;
+ 
+       this[kQuestion](query, cb);
+     });
+diff --git a/test/parallel/test-readline-question-signal-cleanup.js b/test/parallel/test-readline-question-signal-cleanup.js
 new file mode 100644
-index 000000000000..33959512c755
+index 000000000000..7097babcc473
 --- /dev/null
-+++ b/test/parallel/test-domain-error-listener-gc.js
-@@ -0,0 +1,67 @@
-+// Flags: --expose-gc
++++ b/test/parallel/test-readline-question-signal-cleanup.js
+@@ -0,0 +1,129 @@
++// Flags: --expose-internals
 +'use strict';
 +
 +const common = require('../common');
 +const assert = require('assert');
-+const domain = require('domain');
-+const { setImmediate: nextTurn } = require('timers/promises');
-+const { gcUntil } = require('../common/gc');
++const readline = require('readline');
++const readlinePromises = require('readline/promises');
++const { PassThrough } = require('stream');
++const { promisify } = require('util');
++const { getAbortAlgorithmCount } = require('internal/abort_controller');
 +
-+const hasExceptionHandler = () => process.hasUncaughtExceptionCaptureCallback();
++// A question that can't be answered anymore must not stay registered on the
++// signal.
 +
-+// The exception handler is installed while a domain has an 'error' listener.
++function createInterface({ createInterface }, options) {
++  const input = new PassThrough();
++  const output = new PassThrough().setEncoding('utf8');
++  return { input, output, rl: createInterface({ input, output, ...options }) };
++}
++
++// Closing the interface while the question is pending.
++for (const terminal of [true, false]) {
++  const { signal } = new AbortController();
++  const { rl } = createInterface(readline, { terminal });
++  rl.question('hello?', { signal }, common.mustNotCall());
++  assert.strictEqual(getAbortAlgorithmCount(signal), 1);
++  rl.close();
++  process.nextTick(common.mustCall(() => {
++    assert.strictEqual(getAbortAlgorithmCount(signal), 0);
++    assert.strictEqual(rl.listenerCount('close'), 0);
++  }));
++}
++
++// Answering or aborting the question does not leave a listener on the interface.
 +{
-+  const a = domain.create();
-+  const b = domain.create();
-+  const listener = common.mustNotCall();
-+  assert.strictEqual(hasExceptionHandler(), false);
-+  a.on('error', listener);
-+  a.on('error', listener);
-+  b.once('error', listener);
-+  a.removeListener('error', listener);
-+  b.removeListener('error', listener);
-+  assert.strictEqual(hasExceptionHandler(), true);
-+  a.removeListener('error', listener);
-+  assert.strictEqual(hasExceptionHandler(), false);
-+  a.on('error', listener);
-+  assert.strictEqual(hasExceptionHandler(), true);
-+  a.removeAllListeners('error');
-+  assert.strictEqual(hasExceptionHandler(), false);
++  const ac = new AbortController();
++  const { signal } = ac;
++  const { rl } = createInterface(readline);
++  const closeListeners = rl.listenerCount('close');
++
++  rl.question('hello?', { signal }, common.mustCall());
++  rl.write('hi\n');
++  assert.strictEqual(getAbortAlgorithmCount(signal), 0);
++  assert.strictEqual(rl.listenerCount('close'), closeListeners);
++
++  rl.question('hello?', { signal }, common.mustNotCall());
++  ac.abort();
++  assert.strictEqual(getAbortAlgorithmCount(signal), 0);
++  assert.strictEqual(rl.listenerCount('close'), closeListeners);
++  rl.close();
 +}
 +
-+// A domain with an 'error' listener can be collected once it is unused.
-+function createUnusedDomain() {
-+  const d = domain.create();
-+  d.on('error', common.mustNotCall());
-+  d.run(() => {});
-+  return new WeakRef(d);
++// A question is ignored while another one is pending.
++{
++  const { signal } = new AbortController();
++  const { rl } = createInterface(readline);
++  const closeListeners = rl.listenerCount('close');
++  rl.question('hello?', common.mustCall());
++  rl.question('ignored?', { signal }, common.mustNotCall());
++  assert.strictEqual(getAbortAlgorithmCount(signal), 0);
++  assert.strictEqual(rl.listenerCount('close'), closeListeners);
++  rl.write('hi\n');
++  rl.close();
 +}
 +
-+// A domain that is only referenced by a pending callback still handles errors.
-+function createPendingDomain() {
-+  const d = domain.create();
-+  d.on('error', common.mustCall((err) => {
-+    assert.strictEqual(err.message, 'expected');
++// A question can't be asked after the interface is closed.
++{
++  const { signal } = new AbortController();
++  const expected = { code: 'ERR_USE_AFTER_CLOSE' };
++  const { rl } = createInterface(readline);
++  rl.close();
++  assert.throws(() => rl.question('hello?', { signal }, common.mustNotCall()), expected);
++  assert.rejects(promisify(rl.question).call(rl, 'hello?', { signal }), expected)
++    .then(common.mustCall());
++
++  const { rl: rlPromises } = createInterface(readlinePromises);
++  rlPromises.close();
++  assert.rejects(rlPromises.question('hello?', { signal }), expected)
++    .then(common.mustCall());
++
++  assert.strictEqual(getAbortAlgorithmCount(signal), 0);
++  assert.strictEqual(rl.listenerCount('close'), 0);
++}
++
++// An abort that also closes the interface still cancels the question.
++{
++  const ac = new AbortController();
++  const { signal } = ac;
++  const { rl, output } = createInterface(readline, { signal });
++  rl.question('hello?', { signal }, common.mustNotCall());
++  ac.abort();
++  assert.strictEqual(output.read(), 'hello?\r\n');
++}
++
++// A line that arrives after such an abort is not an answer.
++{
++  const ac = new AbortController();
++  const { signal } = ac;
++  const { rl } = createInterface(readline, { signal });
++  rl.question('first?', common.mustCall(() => {
++    rl.question('second?', { signal }, common.mustNotCall());
++    ac.abort();
 +  }));
-+  const { promise, resolve } = Promise.withResolvers();
-+  d.run(common.mustCall(async () => {
-+    await promise;
-+    process.nextTick(() => {
-+      throw new Error('expected');
-+    });
-+  }));
-+  return { ref: new WeakRef(d), resolve };
++  rl.on('line', common.mustCall((line) => assert.strictEqual(line, 'b')));
++  rl.write('a\nb\n');
 +}
 +
-+(async () => {
-+  const unused = createUnusedDomain();
-+  await gcUntil('domain is collected', () => unused.deref() === undefined);
++// Ctrl+C and Ctrl+D reject the promise.
++for (const key of ['\x03', '\x04']) {
++  const { signal } = new AbortController();
++  const { input, rl } = createInterface(readlinePromises, { terminal: true });
++  assert.rejects(rl.question('hello?', { signal }), { name: 'AbortError' })
++    .then(common.mustCall(() => {
++      assert.strictEqual(getAbortAlgorithmCount(signal), 0);
++    }));
++  assert.strictEqual(getAbortAlgorithmCount(signal), 1);
++  input.write(key);
++}
 +
-+  const pending = createPendingDomain();
-+  for (let i = 0; i < 3; i++) {
-+    await nextTurn();
-+    global.gc();
-+  }
-+  assert.notStrictEqual(pending.ref.deref(), undefined);
-+  pending.resolve();
-+})().then(common.mustCall());
++// A pending promise is still rejected when the signal is aborted after close.
++{
++  const ac = new AbortController();
++  const { rl } = createInterface(readlinePromises);
++  assert.rejects(rl.question('hello?', { signal: ac.signal }), {
++    name: 'AbortError',
++  }).then(common.mustCall());
++  rl.close();
++  ac.abort();
++}

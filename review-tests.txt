@@ -1,1 +1,1 @@
-parallel/test-domain* sequential/test-domain* parallel/test-repl* parallel/test-process-* parallel/test-uncaught* abort/test-*domain*
+parallel/test-readline* parallel/test-repl*
