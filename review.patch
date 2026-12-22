@@ -1,96 +1,111 @@
-diff --git a/lib/internal/http2/core.js b/lib/internal/http2/core.js
-index e2c9162e282e..a0fa46c8a25a 100644
---- a/lib/internal/http2/core.js
-+++ b/lib/internal/http2/core.js
-@@ -2841,6 +2841,12 @@ class Http2Stream extends Duplex {
-     }
-     const hasHandle = handle !== undefined;
+diff --git a/lib/net.js b/lib/net.js
+index 6c9454d58f62..7a73405f4fbd 100644
+--- a/lib/net.js
++++ b/lib/net.js
+@@ -2245,19 +2245,12 @@ function afterConnect(status, handle, req, readable, writable) {
  
-+    // setTimeout() is a no-op once the stream is destroyed, so closeStream()
-+    // cannot clear the timer when an open stream is destroyed. Clear it here,
-+    // before the 'aborted' event, as a listener can throw.
-+    clearTimeout(this[kTimeout]);
-+    this.timeout = 0;
-+
-     if (!this.closed) {
-       closeStream(this, code, hasHandle ? kForceRstStream : kNoRstStream);
-     } else if (state.flags & STREAM_FLAGS_RST_DEFERRED) {
-diff --git a/test/parallel/test-http2-stream-timeout-cleared-on-destroy.js b/test/parallel/test-http2-stream-timeout-cleared-on-destroy.js
+ function addClientAbortSignalOption(self, options) {
+   validateAbortSignal(options.signal, 'options.signal');
+-  const { signal } = options;
+-  let disposable;
+ 
+-  function onAbort() {
+-    disposable?.[SymbolDispose]();
+-    self._aborted = true;
+-  }
+-
+-  if (isAborted(signal)) {
+-    process.nextTick(onAbort);
+-  } else {
++  // A signal that is aborted later destroys the socket through the abort
++  // handler of the stream, which also ends the connection attempts.
++  if (isAborted(options.signal)) {
+     process.nextTick(() => {
+-      disposable = addAbortAlgorithmDisposable(signal, onAbort);
++      self._aborted = true;
+     });
+   }
+ }
+diff --git a/test/parallel/test-net-connect-signal-cleanup.js b/test/parallel/test-net-connect-signal-cleanup.js
 new file mode 100644
-index 000000000000..fc0a59ea5822
+index 000000000000..de89f6994454
 --- /dev/null
-+++ b/test/parallel/test-http2-stream-timeout-cleared-on-destroy.js
-@@ -0,0 +1,73 @@
++++ b/test/parallel/test-net-connect-signal-cleanup.js
+@@ -0,0 +1,77 @@
 +// Flags: --expose-internals
 +'use strict';
 +
 +const common = require('../common');
-+if (!common.hasCrypto)
-+  common.skip('missing crypto');
 +const assert = require('assert');
-+const http2 = require('http2');
-+const { kTimeout } = require('internal/timers');
++const net = require('net');
++const { getAbortAlgorithmCount } = require('internal/abort_controller');
 +
-+// A stream that is destroyed while it is still open must not keep its timer
-+// armed: the timer would retain the stream until it fires.
-+function setTimeoutAndCheck(stream) {
-+  stream.setTimeout(30_000, common.mustNotCall());
-+  const timer = stream[kTimeout];
-+  assert.strictEqual(timer._destroyed, false);
-+  stream.on('close', common.mustCall(() => {
-+    assert.strictEqual(timer._destroyed, true);
-+    assert.strictEqual(stream.timeout, 0);
++// A closed socket must not stay registered on the signal.
++const server = net.createServer((socket) => {
++  socket.on('error', () => {});
++  socket.resume();
++});
++
++function checkCleanup(signal, socket, callback) {
++  socket.on('close', common.mustCall(() => {
++    // The stream implementation removes its own listener on 'close' as well.
++    setImmediate(common.mustCall(() => {
++      assert.strictEqual(getAbortAlgorithmCount(signal), 0);
++      callback();
++    }));
 +  }));
 +}
 +
-+function test(onStream, onClient) {
-+  const server = http2.createServer();
-+  server.on('stream', onStream);
-+  server.listen(0, common.mustCall(() => {
-+    const client = http2.connect(`http://localhost:${server.address().port}`);
-+    client.on('close', common.mustCall(() => server.close()));
-+    onClient(client);
++function testConnected(callback) {
++  const { signal } = new AbortController();
++  const socket = net.connect({ port: server.address().port, host: '127.0.0.1', signal });
++  checkCleanup(signal, socket, callback);
++  socket.on('connect', common.mustCall(() => {
++    assert.notStrictEqual(getAbortAlgorithmCount(signal), 0);
++    socket.destroy();
 +  }));
 +}
 +
-+function respond(stream) {
-+  stream.on('error', () => {});
-+  stream.respond({ ':status': 200 });
-+  stream.write('partial');
++function testDestroyedImmediately(callback) {
++  const { signal } = new AbortController();
++  const socket = net.connect({ port: server.address().port, host: '127.0.0.1', signal });
++  checkCleanup(signal, socket, callback);
++  socket.destroy();
 +}
 +
-+// The client is destroyed while a request is open.
-+test(common.mustCall(respond), common.mustCall((client) => {
-+  const req = client.request();
-+  setTimeoutAndCheck(req);
-+  req.on('response', common.mustCall(() => client.destroy()));
-+}));
++// An aborted socket can be connected again to a host with several addresses.
++function testReconnectAfterAbort(callback) {
++  const controller = new AbortController();
++  const options = {
++    port: server.address().port,
++    host: 'example.org',
++    autoSelectFamily: true,
++    lookup: common.mustCall((hostname, options, cb) => {
++      process.nextTick(cb, null, [
++        { address: '127.0.0.1', family: 4 },
++        { address: '127.0.0.1', family: 4 },
++      ]);
++    }, 2),
++  };
++  const socket = net.connect({ ...options, signal: controller.signal });
++  socket.on('error', common.mustCall((err) => {
++    assert.strictEqual(err.name, 'AbortError');
++  }));
++  socket.once('connect', common.mustCall(() => controller.abort()));
++  socket.once('close', common.mustCall(() => {
++    socket.connect(options, common.mustCall(() => {
++      socket.destroy();
++      callback();
++    }));
++  }));
++}
 +
-+// A request is destroyed before the client is connected.
-+test(common.mustNotCall(), common.mustCall((client) => {
-+  const req = client.request();
-+  setTimeoutAndCheck(req);
-+  req.destroy();
-+  client.close();
-+}));
-+
-+// The server destroys an open stream.
-+test(common.mustCall((stream) => {
-+  setTimeoutAndCheck(stream);
-+  stream.destroy();
-+}), common.mustCall((client) => {
-+  const req = client.request();
-+  req.on('error', () => {});
-+  req.on('close', common.mustCall(() => client.close()));
-+  req.resume();
-+}));
-+
-+// An 'aborted' listener throws while the stream is being destroyed.
-+test(common.mustCall(respond), common.mustCall((client) => {
-+  const error = new Error('aborted listener');
-+  const req = client.request({ ':method': 'POST' });
-+  setTimeoutAndCheck(req);
-+  req.on('aborted', common.mustCall(() => { throw error; }));
-+  req.on('error', common.mustCall((err) => assert.strictEqual(err, error)));
-+  req.on('response', common.mustCall(() => client.destroy()));
++server.listen(0, '127.0.0.1', common.mustCall(() => {
++  // Without a connection, the process ends and the missing calls are reported.
++  server.unref();
++  testConnected(common.mustCall(() => {
++    testDestroyedImmediately(common.mustCall(() => {
++      testReconnectAfterAbort(common.mustCall(() => server.close()));
++    }));
++  }));
 +}));

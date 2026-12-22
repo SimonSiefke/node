@@ -1,1 +1,1 @@
-parallel/test-http2* sequential/test-http2* parallel/test-timers*
+parallel/test-net-* sequential/test-net-* parallel/test-tls-* parallel/test-abort* parallel/test-http-*
