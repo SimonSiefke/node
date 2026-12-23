@@ -1,42 +1,172 @@
 diff --git a/lib/internal/streams/destroy.js b/lib/internal/streams/destroy.js
-index e488e18db9a7..a2aff327a0cc 100644
+index e488e18db9a7..b0e243a25fdb 100644
 --- a/lib/internal/streams/destroy.js
 +++ b/lib/internal/streams/destroy.js
-@@ -188,6 +188,9 @@ function undestroy() {
+@@ -73,6 +73,12 @@ function destroy(err, cb) {
+   }
+   if (r) {
+     r[kState] |= kDestroyed;
++    // Destinations must not keep a destroyed source alive. A source that has
++    // ended still waits for them to finish.
++    if (r.openPipes && !r.endEmitted) {
++      for (let i = 0; i < r.openPipes.length; i++)
++        r.openPipes[i].listeners.weaken();
++    }
    }
  
-   if (w) {
-+    // Lets `pipe()` notice that a destination closed and was opened again.
-+    if (w.destroyed)
-+      w.reopenCount = (w.reopenCount ?? 0) + 1;
-     w.constructed = true;
-     w.destroyed = false;
-     w.closed = false;
+   // If still constructing then defer calling _destroy.
+@@ -175,6 +181,10 @@ function undestroy() {
+   const w = this._writableState;
+ 
+   if (r) {
++    if (r.openPipes) {
++      for (let i = 0; i < r.openPipes.length; i++)
++        r.openPipes[i].listeners.strengthen(r.openPipes[i]);
++    }
+     r.constructed = true;
+     r.closed = false;
+     r.closeEmitted = false;
 diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
-index 8fe29e940571..db9a0201ba60 100644
+index 8fe29e940571..969fd1e8f57e 100644
 --- a/lib/internal/streams/readable.js
 +++ b/lib/internal/streams/readable.js
-@@ -22,7 +22,11 @@
- 'use strict';
+@@ -23,6 +23,8 @@
  
  const {
-+  ArrayPrototypeFindIndex,
    ArrayPrototypeIndexOf,
 +  ArrayPrototypePush,
-+  ArrayPrototypeShift,
 +  ArrayPrototypeSplice,
    AsyncIteratorPrototype,
    FunctionPrototypeCall,
    NumberIsInteger,
-@@ -389,7 +393,6 @@ function Readable(options) {
- }
+@@ -36,7 +38,9 @@ const {
+   PromiseReject,
+   PromiseResolve,
+   ReflectApply,
++  SafeFinalizationRegistry,
+   SafeSet,
++  SafeWeakRef,
+   Symbol,
+   SymbolAsyncDispose,
+   SymbolAsyncIterator,
+@@ -306,6 +310,8 @@ function ReadableState(options, stream, isDuplex) {
+   this.pipeOnData = null;
+   this.pipePause = null;
+   this.pipes = [];
++  // The source side of every pipe, see `PipeListeners`.
++  this.openPipes = null;
  
- Readable.prototype.destroy = destroyImpl.destroy;
--Readable.prototype._undestroy = destroyImpl.undestroy;
- Readable.prototype._destroy = function(err, cb) {
-   cb(err);
+   // Should close be emitted on destroy. Defaults to true.
+   if (options && options.emitClose === false) this[kState] &= ~kEmitClose;
+@@ -990,6 +996,85 @@ Readable.prototype._read = function(n) {
+   throw new ERR_METHOD_NOT_IMPLEMENTED('_read()');
  };
-@@ -1048,15 +1051,10 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+ 
++// Removes the listeners of a pipe from its destination after the source was
++// garbage collected.
++let pipeRegistry;
++
++// The listeners that `pipe()` adds to the destination. They only know the source
++// through `pipe`. While the source is destroyed, that reference is weak, so that
++// a destination that lives longer does not keep the source. The listeners stay,
++// because some sources can be used again, like a net.Socket that reconnects.
++// This is not part of `pipe()`, because its closures would keep the source.
++class PipeListeners {
++  constructor(dest, pipe) {
++    let weakPipe;
++    const getPipe = () => pipe ?? weakPipe.deref();
++
++    // Called when the source is destroyed. The source itself keeps `pipe`.
++    this.weaken = () => {
++      if (pipe === undefined)
++        return;
++      if (weakPipe === undefined) {
++        weakPipe = new SafeWeakRef(pipe);
++        pipeRegistry ??= new SafeFinalizationRegistry((ref) => ref.deref()?.remove());
++        // `dest` can lead back to the source, so the registry must not keep it.
++        pipeRegistry.register(pipe, new SafeWeakRef(this));
++      }
++      pipe = undefined;
++    };
++
++    // Called when the source is used again.
++    this.strengthen = (value) => {
++      pipe = value;
++    };
++
++    this.onunpipe = function onunpipe(readable, unpipeInfo) {
++      debug('onunpipe');
++      getPipe()?.onunpipe(readable, unpipeInfo);
++    };
++
++    this.ondrain = function ondrain() {
++      getPipe()?.ondrain();
++    };
++
++    // If the dest has an error, then stop piping into it.
++    // However, don't suppress the throwing behavior for this.
++    const onerror = this.onerror = function onerror(er) {
++      debug('onerror', er);
++      getPipe()?.unpipe();
++      dest.removeListener('error', onerror);
++      if (dest.listenerCount('error') === 0) {
++        const s = dest._writableState || dest._readableState;
++        if (s && !s.errorEmitted) {
++          // User incorrectly emitted 'error' directly on the stream.
++          errorOrDestroy(dest, er);
++        } else {
++          dest.emit('error', er);
++        }
++      }
++    };
++
++    // Both close and finish should trigger unpipe, but only once.
++    const onclose = this.onclose = function onclose() {
++      dest.removeListener('finish', onfinish);
++      getPipe()?.unpipe();
++    };
++    const onfinish = this.onfinish = function onfinish() {
++      debug('onfinish');
++      dest.removeListener('close', onclose);
++      getPipe()?.unpipe();
++    };
++
++    this.remove = () => {
++      dest.removeListener('close', onclose);
++      dest.removeListener('finish', onfinish);
++      dest.removeListener('drain', this.ondrain);
++      dest.removeListener('error', onerror);
++      dest.removeListener('unpipe', this.onunpipe);
++    };
++  }
++}
++
+ Readable.prototype.pipe = function(dest, pipeOpts) {
+   const src = this;
+   const state = this._readableState;
+@@ -1026,9 +1111,13 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+   else
+     src.once('end', endFn);
+ 
+-  dest.on('unpipe', onunpipe);
++  const pipe = { __proto__: null, listeners: undefined, onunpipe, ondrain: undefined, unpipe };
++  const listeners = pipe.listeners = new PipeListeners(dest, pipe);
++
++  dest.on('unpipe', listeners.onunpipe);
++  state.openPipes ??= [];
++  ArrayPrototypePush(state.openPipes, pipe);
+   function onunpipe(readable, unpipeInfo) {
+-    debug('onunpipe');
+     if (readable === src) {
+       if (unpipeInfo && unpipeInfo.hasUnpiped === false) {
+         unpipeInfo.hasUnpiped = true;
+@@ -1042,19 +1131,14 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+     dest.end();
+   }
+ 
+-  let ondrain;
+-
+   let cleanedUp = false;
    function cleanup() {
      debug('cleanup');
      // Cleanup event handlers once the pipe is broken.
@@ -47,155 +177,127 @@ index 8fe29e940571..db9a0201ba60 100644
 -    }
 -    dest.removeListener('error', onerror);
 -    dest.removeListener('unpipe', onunpipe);
-+    removeDestListeners();
++    listeners.remove();
++    const index = ArrayPrototypeIndexOf(state.openPipes, pipe);
++    if (index !== -1)
++      ArrayPrototypeSplice(state.openPipes, index, 1);
      src.removeListener('end', onend);
      src.removeListener('end', unpipe);
-+    src.removeListener('close', onsrcclose);
      src.removeListener('data', ondata);
- 
-     cleanedUp = true;
-@@ -1075,6 +1073,67 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
-       ondrain();
+@@ -1071,8 +1155,8 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+     // a drain. Guarding on `needDrain` used to skip this for a destination that
+     // errored synchronously, leaving it stuck in the set and starving other
+     // destinations piped from the same source (see #53185).
+-    if (ondrain && state.awaitDrainWriters)
+-      ondrain();
++    if (pipe.ondrain && state.awaitDrainWriters)
++      pipe.ondrain();
    }
  
-+  function removeDestListeners() {
-+    dest.removeListener('close', onclose);
-+    dest.removeListener('finish', onfinish);
-+    if (ondrain) {
-+      dest.removeListener('drain', ondrain);
-+    }
-+    dest.removeListener('error', onerror);
-+    dest.removeListener('unpipe', onunpipe);
-+  }
-+
-+  // A source that is destroyed never emits 'end'. Remove the listeners from the
-+  // destination when the source closes, so that a destination that lives longer
-+  // does not keep the source. The pipe itself stays, because some sources can be
-+  // used again, like a net.Socket that reconnects.
-+  // Some streams emit 'close' before 'end' without being destroyed, and those
-+  // still have data to deliver.
-+  let closedPipe;
-+  function onsrcclose() {
-+    if (cleanedUp || closedPipe !== undefined || !state.destroyed ||
-+        (state[kState] & kEndEmitted) !== 0) {
-+      return;
-+    }
-+    removeDestListeners();
-+    closedPipe = {
-+      __proto__: null,
-+      dest,
-+      reopenCount: dest._writableState?.reopenCount,
-+      onunpipe,
-+      onreuse,
-+    };
-+    state.closedPipes ??= [];
-+    ArrayPrototypePush(state.closedPipes, closedPipe);
-+  }
-+
-+  function onreuse() {
-+    const { reopenCount } = closedPipe;
-+    closedPipe = undefined;
-+    // Nothing is written to the destination anymore when the listeners of the
-+    // source were removed.
-+    if (src.listenerCount('data', ondata) === 0)
-+      return;
-+    // This listener has to run before the one of a newer pipe to `dest`.
-+    prependListener(dest, 'unpipe', onunpipe);
-+    // Unpipe when the destination finished, failed or closed in the meantime.
-+    if (dest.destroyed || dest.writable === false || dest.writableFinished ||
-+        dest._writableState?.reopenCount !== reopenCount) {
-+      unpipe();
-+      return;
-+    }
-+    prependListener(dest, 'error', onerror);
-+    dest.once('close', onclose);
-+    dest.once('finish', onfinish);
-+    if (ondrain) {
-+      dest.on('drain', ondrain);
-+      // The destination can have drained in the meantime. Wait until the source
-+      // can be resumed.
-+      if (dest.writableNeedDrain === false && isAwaitingDrain(state, dest))
-+        process.nextTick(ondrain);
-+    }
-+  }
-+
    function pause() {
-     // If the user unpiped during `dest.write()`, it is possible
-     // to get stuck in a permanently paused state if that write
-@@ -1101,6 +1160,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+@@ -1091,13 +1175,13 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+       }
+       src.pause();
+     }
+-    if (!ondrain) {
++    if (!pipe.ondrain) {
+       // When the dest drains, it reduces the awaitDrain counter
+       // on the source.  This would be more elegant with a .once()
+       // handler in flow(), but adding and removing repeatedly is
+       // too slow.
+-      ondrain = pipeOnDrain(src, dest);
+-      dest.on('drain', ondrain);
++      pipe.ondrain = pipeOnDrain(src, dest);
++      dest.on('drain', listeners.ondrain);
      }
    }
  
-+  src.on('close', onsrcclose);
-   src.on('data', ondata);
-   function ondata(chunk) {
-     debug('ondata');
-@@ -1169,6 +1229,12 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
-   return dest;
- };
+@@ -1116,38 +1200,11 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+     }
+   }
  
-+function isAwaitingDrain(state, dest) {
-+  return (state[kState] & kMultiAwaitDrain) !== 0 ?
-+    state.awaitDrainWriters.has(dest) :
-+    state.awaitDrainWriters === dest;
-+}
-+
- function pipeOnDrain(src, dest) {
-   return function pipeOnDrainFunctionResult() {
-     const state = src._readableState;
-@@ -1208,8 +1274,13 @@ Readable.prototype.unpipe = function(dest) {
-     state.pipePause = null;
-     this.pause();
+-  // If the dest has an error, then stop piping into it.
+-  // However, don't suppress the throwing behavior for this.
+-  function onerror(er) {
+-    debug('onerror', er);
+-    unpipe();
+-    dest.removeListener('error', onerror);
+-    if (dest.listenerCount('error') === 0) {
+-      const s = dest._writableState || dest._readableState;
+-      if (s && !s.errorEmitted) {
+-        // User incorrectly emitted 'error' directly on the stream.
+-        errorOrDestroy(dest, er);
+-      } else {
+-        dest.emit('error', er);
+-      }
+-    }
+-  }
+-
+   // Make sure our error handler is attached before userland ones.
+-  prependListener(dest, 'error', onerror);
++  prependListener(dest, 'error', listeners.onerror);
  
-+    const { closedPipes } = state;
-+    state.closedPipes = undefined;
+-  // Both close and finish should trigger unpipe, but only once.
+-  function onclose() {
+-    dest.removeListener('finish', onfinish);
+-    unpipe();
+-  }
+-  dest.once('close', onclose);
+-  function onfinish() {
+-    debug('onfinish');
+-    dest.removeListener('close', onclose);
+-    unpipe();
+-  }
+-  dest.once('finish', onfinish);
++  dest.once('close', listeners.onclose);
++  dest.once('finish', listeners.onfinish);
+ 
+   function unpipe() {
+     debug('unpipe');
+@@ -1157,6 +1214,10 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+   // Tell the dest that it's being piped to.
+   dest.emit('pipe', src);
+ 
++  // The source can already be destroyed.
++  if ((state[kState] & (kDestroyed | kEndEmitted)) === kDestroyed)
++    listeners.weaken();
 +
+   // Start the flow if it hasn't been started already.
+ 
+   if (dest.writableNeedDrain === true) {
+@@ -1210,6 +1271,7 @@ Readable.prototype.unpipe = function(dest) {
+ 
      for (let i = 0; i < dests.length; i++)
        dests[i].emit('unpipe', this, { hasUnpiped: false });
-+    for (let i = 0; i < closedPipes?.length; i++)
-+      closedPipes[i].onunpipe(this, { hasUnpiped: false });
++    forgetOpenPipes(state);
      return this;
    }
  
-@@ -1226,9 +1297,32 @@ Readable.prototype.unpipe = function(dest) {
+@@ -1225,10 +1287,18 @@ Readable.prototype.unpipe = function(dest) {
+     this.pause();
  
    dest.emit('unpipe', this, unpipeInfo);
++  forgetOpenPipes(state);
  
-+  // The destination has no listener for a pipe of a closed source.
-+  if (!unpipeInfo.hasUnpiped && state.closedPipes !== undefined) {
-+    const { closedPipes } = state;
-+    const index = ArrayPrototypeFindIndex(closedPipes,
-+                                          (pipe) => pipe.dest === dest);
-+    if (index !== -1)
-+      ArrayPrototypeSplice(closedPipes, index, 1)[0].onunpipe(this, unpipeInfo);
-+  }
-+
    return this;
  };
  
-+// Continue the pipes of a closed source that is used again.
-+Readable.prototype._undestroy = function() {
-+  const state = this._readableState;
-+  if (state.closedPipes !== undefined) {
-+    // This happens before the source is reset, because `unpipe()` would pause it
-+    // otherwise. One at a time, because an 'unpipe' listener can remove other
-+    // pipes.
-+    while (state.closedPipes?.length > 0)
-+      ArrayPrototypeShift(state.closedPipes).onreuse();
-+    state.closedPipes = undefined;
-+  }
-+  FunctionPrototypeCall(destroyImpl.undestroy, this);
-+};
++// The cleanup of a pipe does not run when its 'unpipe' listener was removed, for
++// example with `dest.removeAllListeners()`.
++function forgetOpenPipes(state) {
++  if (state.pipes.length === 0 && state.openPipes?.length > 0)
++    state.openPipes = [];
++}
 +
  // Set up data events if they are asked for
  // Ensure readable listeners eventually get something.
  Readable.prototype.on = function(ev, fn) {
 diff --git a/test/parallel/test-stream-pipe-source-destroyed.js b/test/parallel/test-stream-pipe-source-destroyed.js
 new file mode 100644
-index 000000000000..7d6f3af36e30
+index 000000000000..b0e21f0af021
 --- /dev/null
 +++ b/test/parallel/test-stream-pipe-source-destroyed.js
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,412 @@
 +'use strict';
 +
 +const common = require('../common');
@@ -206,35 +308,8 @@ index 000000000000..7d6f3af36e30
 +const events = ['close', 'drain', 'error', 'finish', 'unpipe'];
 +const count = (stream) => events.map((event) => stream.listenerCount(event));
 +
-+// A destroyed source is removed from a destination that is still in use.
-+{
-+  const dest = new PassThrough();
-+  const before = count(dest);
-+  const src = new Readable({ read() {} });
-+  src.pipe(dest);
-+  src.destroy();
-+  src.on('close', common.mustCall(() => {
-+    assert.deepStrictEqual(count(dest), before);
-+    assert.strictEqual(dest.destroyed, false);
-+    assert.strictEqual(dest.writableEnded, false);
-+  }));
-+}
-+
-+// The same is true when the source is destroyed while waiting for 'drain'.
-+{
-+  const dest = new PassThrough({ highWaterMark: 1 });
-+  const before = count(dest);
-+  const src = new Readable({ read() {} });
-+  src.pipe(dest);
-+  src.push('abc');
-+  setImmediate(common.mustCall(() => {
-+    assert.strictEqual(dest.listenerCount('drain'), before[1] + 1);
-+    src.destroy();
-+    src.on('close', common.mustCall(() => {
-+      assert.deepStrictEqual(count(dest), before);
-+    }));
-+  }));
-+}
++// `pipe()` must not change what a source does that is destroyed, closed or used
++// again. The garbage collection is tested in test-stream-pipe-source-gc.js.
 +
 +// A source that ends still ends the destination.
 +{
@@ -247,18 +322,22 @@ index 000000000000..7d6f3af36e30
 +}
 +
 +// A source that emits 'close' early without being destroyed still delivers its
-+// data.
++// data, also when it waits for 'drain' at that time.
 +{
-+  const dest = new PassThrough();
++  const dest = new PassThrough({ highWaterMark: 1 });
 +  const src = new Readable({ read() {} });
 +  src.pipe(dest);
 +  src.push('ab');
-+  src.push(null);
-+  src.emit('close');
-+  dest.setEncoding('utf8');
-+  let data = '';
-+  dest.on('data', (chunk) => { data += chunk; });
-+  dest.on('end', common.mustCall(() => assert.strictEqual(data, 'ab')));
++  setImmediate(common.mustCall(() => {
++    assert.strictEqual(dest.writableNeedDrain, true);
++    src.push('cd');
++    src.push(null);
++    src.emit('close');
++    dest.setEncoding('utf8');
++    let data = '';
++    dest.on('data', (chunk) => { data += chunk; });
++    dest.on('end', common.mustCall(() => assert.strictEqual(data, 'abcd')));
++  }));
 +}
 +
 +// An ended source is only unpiped when the destination has finished, also when
@@ -291,15 +370,17 @@ index 000000000000..7d6f3af36e30
 +  assert.strictEqual(src.listenerCount('close'), before);
 +}
 +
-+// Destroys `src`, calls `whenClosed`, uses `src` again, pushes 'a' and calls
-+// `callback` when it was written.
++// Destroys `src`, calls `whenClosed`, uses `src` again later, pushes 'a' and
++// calls `callback` when it was written.
 +function reuse(src, whenClosed, callback) {
 +  src.destroy();
 +  src.once('close', common.mustCall(() => {
 +    whenClosed();
-+    src._undestroy();
-+    src.push('a');
-+    setImmediate(callback);
++    setImmediate(common.mustCall(() => {
++      src._undestroy();
++      src.push('a');
++      setImmediate(callback);
++    }));
 +  }));
 +}
 +
@@ -321,7 +402,7 @@ index 000000000000..7d6f3af36e30
 +  const legacy = new Stream();
 +  legacy.writable = true;
 +  legacy.write = common.mustNotCall();
-+  legacy.end = () => { legacy.writable = false; };
++  legacy.end = () => { legacy.writable = false; legacy.emit('finish'); };
 +  const failed = new Writable({
 +    autoDestroy: false,
 +    write(chunk, encoding, callback) { callback(new Error('failed')); },
@@ -346,8 +427,6 @@ index 000000000000..7d6f3af36e30
 +    reopened._undestroy();
 +    legacy.end();
 +    failed.write('x');
-+    // The error is set synchronously, and the event is emitted later.
-+    assert.strictEqual(failed.writable, false);
 +  }), common.mustCall(() => {
 +    assert.deepStrictEqual(src._readableState.pipes, [dest]);
 +    assert.strictEqual(src.listenerCount('data'), 1);
@@ -359,9 +438,7 @@ index 000000000000..7d6f3af36e30
 +    assert.strictEqual(readText(dest), 'a');
 +
 +    // The same works a second time.
-+    reuse(src, common.mustCall(() => {
-+      assert.strictEqual(dest.listenerCount('finish'), before[0][3]);
-+    }), common.mustCall(() => {
++    reuse(src, () => {}, common.mustCall(() => {
 +      assert.strictEqual(readText(dest), 'a');
 +      assert.deepStrictEqual(count(dest), piped);
 +      // The source still ends the destination.
@@ -390,35 +467,22 @@ index 000000000000..7d6f3af36e30
 +  }));
 +}
 +
-+// A source that waits for 'drain' continues when it is used again, no matter
-+// when the destination drains and how many destinations there are.
++// A source that waits for 'drain' continues when it is used again.
 +for (const others of [0, 1]) {
-+  for (const drainWhenClosed of [true, false]) {
-+    const src = new Readable({ read() {} });
-+    const dest = new PassThrough({ highWaterMark: 1 });
-+    src.pipe(dest);
-+    for (let i = 0; i < others; i++) src.pipe(new PassThrough());
-+    src.push('abc');
-+    let data = '';
-+    const read = () => dest.on('data', (chunk) => { data += chunk; });
-+    setImmediate(common.mustCall(() => {
-+      assert.strictEqual(dest.writableNeedDrain, true);
-+      src.destroy();
-+      src.once('close', common.mustCall(() => {
-+        if (drainWhenClosed) read();
-+        setImmediate(common.mustCall(() => {
-+          assert.strictEqual(dest.writableNeedDrain, !drainWhenClosed);
-+          src._undestroy();
-+          src.push('d');
-+          if (!drainWhenClosed) read();
-+          src.push(null);
-+          dest.on('end', common.mustCall(() => {
-+            assert.strictEqual(data, 'abcd');
-+          }));
-+        }));
-+      }));
++  const src = new Readable({ read() {} });
++  const dest = new PassThrough({ highWaterMark: 1 });
++  src.pipe(dest);
++  for (let i = 0; i < others; i++) src.pipe(new PassThrough());
++  src.push('abc');
++  setImmediate(common.mustCall(() => {
++    assert.strictEqual(dest.writableNeedDrain, true);
++    reuse(src, () => {}, common.mustCall(() => {
++      let data = '';
++      dest.on('data', (chunk) => { data += chunk; });
++      dest.on('end', common.mustCall(() => assert.strictEqual(data, 'abca')));
++      src.push(null);
 +    }));
-+  }
++  }));
 +}
 +
 +// A source that was paused stays paused.
@@ -462,7 +526,6 @@ index 000000000000..7d6f3af36e30
 +    }
 +  }), common.mustCall(() => {
 +    assert.strictEqual(readText(dest), 'a');
-+    assert.strictEqual(dest.listenerCount('unpipe'), 1);
 +  }));
 +}
 +
@@ -499,6 +562,47 @@ index 000000000000..7d6f3af36e30
 +      src.push(null);
 +      src.on('end', common.mustCall());
 +    }));
++  }));
++}
++
++// A source that waits for a destination continues with the others when that one is
++// destroyed, no matter when they were piped.
++for (const later of [true, false]) {
++  const src = new Readable({ read() {} });
++  const full = new PassThrough({ highWaterMark: 1 });
++  const dest = new PassThrough();
++  src.pipe(full);
++  if (!later) src.pipe(dest);
++  src.push('abc');
++  setImmediate(common.mustCall(() => {
++    assert.strictEqual(full.writableNeedDrain, true);
++    src.destroy();
++    src.once('close', common.mustCall(() => {
++      full.destroy();
++      if (later) src.pipe(dest);
++      src._undestroy();
++      src.push('d');
++      setImmediate(common.mustCall(() => {
++        assert.strictEqual(readText(dest), later ? 'd' : 'abcd');
++        assert.deepStrictEqual(src._readableState.pipes, [dest]);
++      }));
++    }));
++  }));
++}
++
++// A source whose listeners were removed is still unpiped from old destinations.
++{
++  const src = new Readable({ read() {} });
++  const old = new PassThrough();
++  const dest = new PassThrough();
++  src.pipe(old);
++  reuse(src, common.mustCall(() => {
++    src.removeAllListeners();
++    old.destroy();
++    src.pipe(dest);
++  }), common.mustCall(() => {
++    assert.strictEqual(readText(dest), 'a');
++    assert.deepStrictEqual(src._readableState.pipes, [dest]);
 +  }));
 +}
 +
@@ -582,8 +686,13 @@ index 000000000000..7d6f3af36e30
 +
 +// A socket with the `onread` option can also reconnect when it is piped.
 +{
++  let connections = 0;
 +  const server = net.createServer(common.mustCall((connection) => {
 +    connection.on('error', () => {});
++    if (++connections === 2) {
++      connection.end();
++      server.close();
++    }
 +  }, 2));
 +  server.listen(0, '127.0.0.1', common.mustCall(() => {
 +    const { port } = server.address();
@@ -596,11 +705,166 @@ index 000000000000..7d6f3af36e30
 +      socket.destroy();
 +      socket.once('close', common.mustCall(() => {
 +        socket.connect(port, '127.0.0.1');
-+        socket.once('connect', common.mustCall(() => {
-+          socket.destroy();
-+          server.close();
-+        }));
++        socket.once('connect', common.mustCall());
 +      }));
 +    }));
 +  }));
 +}
+diff --git a/test/parallel/test-stream-pipe-source-gc.js b/test/parallel/test-stream-pipe-source-gc.js
+new file mode 100644
+index 000000000000..e99cb72854be
+--- /dev/null
++++ b/test/parallel/test-stream-pipe-source-gc.js
+@@ -0,0 +1,152 @@
++// Flags: --expose-gc
++'use strict';
++
++// A destination that lives longer than a destroyed source must not keep it.
++
++require('../common');
++const { gcUntil } = require('../common/gc');
++const assert = require('assert');
++const { once } = require('events');
++const { PassThrough, Readable, Stream } = require('stream');
++const { test } = require('node:test');
++
++const events = ['close', 'drain', 'error', 'finish', 'unpipe'];
++const count = (stream) => events.map((event) => stream.listenerCount(event));
++const newSource = (options) => new Readable({ read() {}, ...options });
++const tick = () => new Promise(setImmediate);
++
++const cases = {
++  'destroyed': (dest) => {
++    const src = newSource();
++    src.pipe(dest);
++    src.destroy();
++    return src;
++  },
++  'destroyed with an error': (dest) => {
++    const src = newSource();
++    src.on('error', () => {});
++    src.pipe(dest);
++    src.destroy(new Error('failed'));
++    return src;
++  },
++  'destroyed without a close event': (dest) => {
++    const src = newSource({ emitClose: false });
++    src.pipe(dest);
++    src.destroy();
++    return src;
++  },
++  'destroyed before it was piped': async (dest) => {
++    const src = newSource();
++    src.destroy();
++    await once(src, 'close');
++    src.pipe(dest);
++    return src;
++  },
++  'destroyed while waiting for drain': async (dest) => {
++    const src = newSource();
++    src.pipe(dest);
++    src.push('abc');
++    await tick();
++    src.destroy();
++    return src;
++  },
++  'destroyed again after it was used again': async (dest) => {
++    const src = newSource();
++    src.pipe(dest);
++    src.destroy();
++    await once(src, 'close');
++    src._undestroy();
++    src.destroy();
++    return src;
++  },
++  'a duplex stream': (dest) => {
++    const src = new PassThrough();
++    src.pipe(dest);
++    src.destroy();
++    return src;
++  },
++};
++
++for (const [name, create] of Object.entries(cases)) {
++  test(`collects a source that is ${name}`, async () => {
++    const dest = new PassThrough({ highWaterMark: 1 }).setMaxListeners(0);
++    const before = count(dest);
++    const refs = [];
++    for (let i = 0; i < 10; i++)
++      refs.push(new WeakRef(await create(dest)));
++    // The last source can still be referenced from the stack.
++    await gcUntil(name, () => refs.filter((ref) => ref.deref()).length <= 1);
++    // The listeners are removed too.
++    await gcUntil(name, () => count(dest).every((n, i) => n <= before[i] + 1));
++    assert.strictEqual(dest.destroyed, false);
++    assert.strictEqual(dest.writable, true);
++  });
++}
++
++test('collects a source and a destination that references it', async () => {
++  const refs = [];
++  for (let i = 0; i < 10; i++) {
++    const dest = new PassThrough();
++    dest.source = cases.destroyed(dest);
++    refs.push(new WeakRef(dest));
++    await tick();
++  }
++  await gcUntil('cycle', () => refs.filter((ref) => ref.deref()).length <= 1);
++});
++
++test('does not hide errors of the destination', async () => {
++  const dest = new Stream();
++  dest.write = () => true;
++  const ref = new WeakRef(cases.destroyed(dest));
++  await gcUntil('source', () => ref.deref() === undefined);
++  assert.throws(() => dest.emit('error', new Error('failed')), /failed/);
++});
++
++test('keeps the pipe of a source that is still referenced', async () => {
++  for (const reset of [true, false]) {
++    const src = newSource();
++    const dest = new PassThrough();
++    const closed = new PassThrough();
++    src.pipe(dest);
++    src.pipe(closed);
++    src.destroy();
++    await once(src, 'close');
++    if (reset) src.removeAllListeners();
++    for (let i = 0; i < 5; i++) {
++      await tick();
++      globalThis.gc();
++    }
++    closed.destroy();
++    await once(closed, 'close');
++    assert.deepStrictEqual(src._readableState.pipes, [dest]);
++    src._undestroy();
++    src.push('a');
++    await tick();
++    assert.strictEqual(dest.read()?.toString(), reset ? undefined : 'a');
++  }
++});
++
++test('keeps a source that is used again', async () => {
++  const dest = new PassThrough({ highWaterMark: 1 });
++  await (async () => {
++    const src = newSource();
++    src.pipe(dest);
++    src.destroy();
++    await once(src, 'close');
++    src._undestroy();
++    src.push('abc');
++    await tick();
++    assert.strictEqual(dest.writableNeedDrain, true);
++    src.push('d');
++    src.push(null);
++  })();
++  // Only the destination leads to the source now.
++  for (let i = 0; i < 5; i++) {
++    await tick();
++    globalThis.gc();
++  }
++  let data = '';
++  dest.on('data', (chunk) => { data += chunk; });
++  await once(dest, 'end');
++  assert.strictEqual(data, 'abcd');
++});

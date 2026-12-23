@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/destroy.js b/lib/internal/streams/destroy.js
+index b0e243a25fdb..7a19009de0ab 100644
+--- a/lib/internal/streams/destroy.js
++++ b/lib/internal/streams/destroy.js
+@@ -183,7 +183,7 @@ function undestroy() {
+   if (r) {
+     if (r.openPipes) {
+       for (let i = 0; i < r.openPipes.length; i++)
+-        r.openPipes[i].listeners.strengthen(r.openPipes[i]);
++        ;
+     }
+     r.constructed = true;
+     r.closed = false;

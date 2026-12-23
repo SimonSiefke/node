@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 969fd1e8f57e..e13f5ac0ebdf 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1018,7 +1018,7 @@ class PipeListeners {
+         weakPipe = new SafeWeakRef(pipe);
+         pipeRegistry ??= new SafeFinalizationRegistry((ref) => ref.deref()?.remove());
+         // `dest` can lead back to the source, so the registry must not keep it.
+-        pipeRegistry.register(pipe, new SafeWeakRef(this));
++        pipeRegistry.register(pipe, { deref: () => this });
+       }
+       pipe = undefined;
+     };
