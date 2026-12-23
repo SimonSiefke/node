@@ -51,6 +51,8 @@ static uvwasi_errno_t uvwasi__insert_stdio(uvwasi_t* uvwasi,
   if (wrap->id != expected)
     err = UVWASI_EBADF;
 
+  wrap->is_stdio = 1;
+
   uv_mutex_unlock(&wrap->mutex);
   return err;
 }
@@ -171,6 +173,7 @@ uvwasi_errno_t uvwasi_fd_table_insert(uvwasi_t* uvwasi,
   entry->rights_base = rights_base;
   entry->rights_inheriting = rights_inheriting;
   entry->preopen = preopen;
+  entry->is_stdio = 0;
 
   if (wrap != NULL) {
     uv_mutex_lock(&entry->mutex);
@@ -240,6 +243,7 @@ error_exit:
 
 void uvwasi_fd_table_free(uvwasi_t* uvwasi, struct uvwasi_fd_table_t* table) {
   struct uvwasi_fd_wrap_t* entry;
+  uv_fs_t req;
   uint32_t i;
 
   if (uvwasi == NULL || table == NULL)
@@ -250,6 +254,12 @@ void uvwasi_fd_table_free(uvwasi_t* uvwasi, struct uvwasi_fd_table_t* table) {
 
     if (entry == NULL)
       continue;
+
+    /* The stdio descriptors belong to the embedder. */
+    if (!entry->is_stdio && entry->sock == NULL) {
+      uv_fs_close(NULL, &req, entry->fd, NULL);
+      uv_fs_req_cleanup(&req);
+    }
 
     uv_mutex_destroy(&entry->mutex);
     uvwasi__free(uvwasi, entry);
