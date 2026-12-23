@@ -1204,8 +1204,11 @@ void MessagePort::MoveToContext(const FunctionCallbackInfo<Value>& args) {
   }
 
   std::unique_ptr<MessagePortData> data;
-  if (!port->IsDetached())
+  if (!port->IsDetached()) {
+    // The original port can not be used anymore.
+    port->Close();
     data = port->Detach();
+  }
 
   Context::Scope context_scope(context_wrapper->context());
   MessagePort* target =
