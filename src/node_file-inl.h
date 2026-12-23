@@ -440,8 +440,9 @@ void ResolveOrReject(FSReqBase* req_wrap, Fn&& produce) {
   }
 }
 
-// Closes a file created by mkstemp() whose descriptor cannot be handed to JS.
-inline void CloseMkstempFd(int fd) {
+// Closes a descriptor that cannot be handed to JS, or whose asynchronous close
+// was canceled.
+inline void CloseFdSync(int fd) {
   uv_fs_t close_req;
   uv_fs_close(nullptr, &close_req, fd, nullptr);
   uv_fs_req_cleanup(&close_req);
@@ -472,7 +473,7 @@ v8::MaybeLocal<v8::Value> MkstempResult(v8::Isolate* isolate,
   v8::Local<v8::Value> path;
   v8::Local<v8::Value> file;
   if (!encode_path().ToLocal(&path) || !make_file().ToLocal(&file)) {
-    CloseMkstempFd(fd);
+    CloseFdSync(fd);
     return {};
   }
   v8::Local<v8::Value> result[] = {path, file};
