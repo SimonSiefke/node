@@ -494,10 +494,10 @@ index bdcd8c985446..4ed8e3a40bf3 100644
    std::vector<int> hidden_col_indices_;
 diff --git a/test/parallel/test-sqlite-gc.js b/test/parallel/test-sqlite-gc.js
 new file mode 100644
-index 000000000000..cf3041ed4a88
+index 000000000000..25481020c804
 --- /dev/null
 +++ b/test/parallel/test-sqlite-gc.js
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,185 @@
 +// Flags: --expose-gc
 +'use strict';
 +
@@ -593,10 +593,10 @@ index 000000000000..cf3041ed4a88
 +      const db = new Database(':memory:');
 +      db.exec('CREATE TABLE t (a); INSERT INTO t VALUES (1), (1), (2), (2)');
 +      db.aggregate('a', {
-+        start: 0,
-+        step: (sum, value) => sum + value,
-+        inverse: (sum, value) => sum - value,
-+        result: () => (db ? 1 : 0),
++        start: () => ({ db, sum: 0 }),
++        step: (state, value) => ({ db, sum: state.sum + value }),
++        inverse: (state, value) => ({ db, sum: state.sum - value }),
++        result: (state) => state.sum,
 +      });
 +      const iterator = db.prepare(query).iterate();
 +      iterator.next();
@@ -628,6 +628,23 @@ index 000000000000..cf3041ed4a88
 +    return refs.filter((ref) => ref.deref()).length <= 1;
 +  });
 +  assert.strictEqual(db.prepare('SELECT a FROM m').get().a, 10);
++});
++
++test('collects replaced callbacks while the database is in use', async () => {
++  const db = new Database(':memory:');
++  const refs = [];
++  for (let i = 0; i < 10; i++) {
++    const fn = () => i;
++    const step = (state, value) => i;
++    const result = () => i;
++    db.function('f', fn);
++    db.aggregate('a', { start: 0, step, result });
++    refs.push(new WeakRef(fn), new WeakRef(step), new WeakRef(result));
++  }
++  // The callbacks of the last registration are still in use.
++  await gcUntil('replaced callbacks', () => refs.filter((ref) => ref.deref()).length <= 3);
++  assert.strictEqual(db.prepare('SELECT f() AS value').get().value, 9);
++  assert.strictEqual(db.prepare('SELECT a(1) AS value').get().value, 9);
 +});
 +
 +test('collects databases with a replaced module that was used by a statement', async () => {
