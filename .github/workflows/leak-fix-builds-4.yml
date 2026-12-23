@@ -8,7 +8,7 @@ on:
     branches: [ci/leak-fix-builds-4]
 
 env:
-  FIXES: cluster ipc-channel vfs wasi readline-iterator
+  FIXES: cluster ipc-channel vfs wasi readline-iterator dns http-client net-connect dgram spawn worker fs-watch pipeline-web
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'
   CC: sccache clang-19
@@ -81,6 +81,14 @@ jobs:
           - { binary: vfs, tests: "parallel/test-vfs-* parallel/test-module-* parallel/test-require-* es-module" }
           - { binary: wasi, tests: "wasi parallel/test-permission-wasi*" }
           - { binary: readline-iterator, tests: "parallel/test-readline* parallel/test-repl* parallel/test-fs-*readline* parallel/test-events-on*" }
+          - { binary: dns, tests: "parallel/test-dns-* parallel/test-net-*" }
+          - { binary: http-client, tests: "parallel/test-http-* parallel/test-https-*" }
+          - { binary: net-connect, tests: "parallel/test-net-* parallel/test-tls-* parallel/test-https-* parallel/test-http2-*" }
+          - { binary: dgram, tests: "parallel/test-dgram-*" }
+          - { binary: spawn, tests: "parallel/test-child-process-* sequential/test-child-process-* parallel/test-cluster-*" }
+          - { binary: worker, tests: "parallel/test-worker-*" }
+          - { binary: fs-watch, tests: "parallel/test-fs-watch* sequential/test-fs-watch*" }
+          - { binary: pipeline-web, tests: "parallel/test-stream-* parallel/test-whatwg-*" }
           - { binary: all, tests: "parallel", run: "--run=0,4" }
           - { binary: all, tests: "parallel", run: "--run=1,4" }
           - { binary: all, tests: "parallel", run: "--run=2,4" }
@@ -117,12 +125,12 @@ jobs:
         env:
           FIX: ${{ matrix.binary }}
         run: |
-          test=$(git apply --numstat -R "leak-patches/$FIX.patch" | awk '$3 ~ /^test\// { print $3 }')
-          test -n "$test"
-          if python3 tools/test.py --shell "$RUNNER_TEMP/baseline/node" "${test#test/}"; then
-            echo "::error::$test passes without the fix"; exit 1
-          fi
-          python3 tools/test.py --repeat 20 -j 4 --shell "$RUNNER_TEMP/fixed/node" "${test#test/}"
+          for test in $(git apply --numstat -R "leak-patches/$FIX.patch" | awk '$3 ~ /^test\// { print $3 }'); do
+            if python3 tools/test.py --shell "$RUNNER_TEMP/baseline/node" "${test#test/}"; then
+              echo "::error::$test passes without the fix"; exit 1
+            fi
+            python3 tools/test.py --repeat 20 -j 4 --shell "$RUNNER_TEMP/fixed/node" "${test#test/}"
+          done
       - name: Related tests
         if: always()
         env:

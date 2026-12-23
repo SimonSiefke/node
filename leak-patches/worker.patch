@@ -1,0 +1,82 @@
+diff --git a/lib/internal/worker.js b/lib/internal/worker.js
+index 51841912cd19..ebd69f32941b 100644
+--- a/lib/internal/worker.js
++++ b/lib/internal/worker.js
+@@ -376,20 +376,30 @@ class Worker extends EventEmitter {
+     });
+     setupPortReferencing(this[kPublicPort], this, 'message');
+ 
+-    this[kPort].postMessage({
+-      argv,
+-      entrypoint: process.entrypoint,
+-      type: messageTypes.LOAD_SCRIPT,
+-      filename,
+-      doEval,
+-      cwdCounter: cwdCounter || workerIo.sharedCwdCounter,
+-      workerData: options.workerData,
+-      webWorkerData: options[kWebWorkerData],
+-      environmentData,
+-      hasStdin: !!options.stdin,
+-      publicPort: publicPortToWorker,
+-      mainThreadPort: mainThreadPortToWorker,
+-    }, transferList);
++    try {
++      this[kPort].postMessage({
++        argv,
++        entrypoint: process.entrypoint,
++        type: messageTypes.LOAD_SCRIPT,
++        filename,
++        doEval,
++        cwdCounter: cwdCounter || workerIo.sharedCwdCounter,
++        workerData: options.workerData,
++        webWorkerData: options[kWebWorkerData],
++        environmentData,
++        hasStdin: !!options.stdin,
++        publicPort: publicPortToWorker,
++        mainThreadPort: mainThreadPortToWorker,
++      }, transferList);
++    } catch (err) {
++      // The worker data could not be cloned. The thread is not started, so
++      // `onexit` will not be called and everything has to be closed here.
++      destroyMainThreadPort(this.threadId);
++      this[kPublicPort].close();
++      this[kPort].close();
++      this[kDispose]();
++      throw err;
++    }
+     // Use this to cache the Worker's loopStart value once available.
+     this[kLoopStartTime] = -1;
+     this[kIsOnline] = false;
+diff --git a/test/parallel/test-worker-data-clone-error-close.js b/test/parallel/test-worker-data-clone-error-close.js
+new file mode 100644
+index 000000000000..6424a9752c79
+--- /dev/null
++++ b/test/parallel/test-worker-data-clone-error-close.js
+@@ -0,0 +1,27 @@
++'use strict';
++
++// A worker that can not be started because its data can not be cloned should
++// not leave open ports and stdio streams behind.
++
++const common = require('../common');
++const assert = require('assert');
++const { once } = require('events');
++const { Worker } = require('worker_threads');
++
++const pipes = [];
++process.stdout.on('pipe', (stream) => pipes.push(stream));
++process.stderr.on('pipe', (stream) => pipes.push(stream));
++
++assert.throws(() => new Worker('', { eval: true, workerData: () => {} }), {
++  name: 'DataCloneError',
++});
++assert.strictEqual(pipes.length, 2);
++
++Promise.all(pipes.map((stream) => once(stream, 'end'))).then(common.mustCall(() => {
++  assert.strictEqual(process.stdout.listenerCount('unpipe'), 0);
++  assert.strictEqual(process.stderr.listenerCount('unpipe'), 0);
++}));
++
++process.on('exit', () => {
++  assert(!process.getActiveResourcesInfo().includes('MessagePort'));
++});

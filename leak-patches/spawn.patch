@@ -1,0 +1,199 @@
+diff --git a/lib/child_process.js b/lib/child_process.js
+index 4ccbc87d91f7..cb8fc573eb69 100644
+--- a/lib/child_process.js
++++ b/lib/child_process.js
+@@ -925,7 +925,14 @@ function spawn(file, args, options) {
+   const child = new ChildProcess();
+ 
+   debug('spawn', options);
+-  child.spawn(options);
++  try {
++    child.spawn(options);
++  } catch (err) {
++    // The caller has no access to the child, so nobody else can close it.
++    child._handle?.close();
++    child._handle = null;
++    throw err;
++  }
+ 
+   if (options.timeout > 0) {
+     let timeoutId = setTimeout(() => {
+diff --git a/lib/internal/child_process.js b/lib/internal/child_process.js
+index 56a772de3717..64466410dccc 100644
+--- a/lib/internal/child_process.js
++++ b/lib/internal/child_process.js
+@@ -387,6 +387,11 @@ ChildProcess.prototype.spawn = function spawn(options) {
+ 
+   validateObject(options, 'options');
+ 
++  // Validate this before the pipes are created.
++  validateOneOf(options.serialization, 'options.serialization',
++                [undefined, 'json', 'advanced']);
++  const serialization = options.serialization || 'json';
++
+   // If no `stdio` option was given - use default
+   let stdio = options.stdio || 'pipe';
+ 
+@@ -396,11 +401,6 @@ ChildProcess.prototype.spawn = function spawn(options) {
+   const ipcFd = stdio.ipcFd;
+   stdio = options.stdio = stdio.stdio;
+ 
+-
+-  validateOneOf(options.serialization, 'options.serialization',
+-                [undefined, 'json', 'advanced']);
+-  const serialization = options.serialization || 'json';
+-
+   if (ipc !== undefined) {
+     // Let child process know about opened IPC channel
+     if (options.envPairs === undefined)
+@@ -463,16 +463,14 @@ ChildProcess.prototype.spawn = function spawn(options) {
+ 
+     // There is no point in continuing when we've hit EMFILE or ENFILE
+     // because we won't be able to set up the stdio file descriptors.
+-    if (err === UV_EMFILE || err === UV_ENFILE)
++    // Some of the pipes may already be open.
++    if (err === UV_EMFILE || err === UV_ENFILE) {
++      closeStdioPipes(stdio);
+       return err;
++    }
+   } else if (err) {
+     // Close all opened fds on error
+-    for (i = 0; i < stdio.length; i++) {
+-      const stream = stdio[i];
+-      if (stream.type === 'pipe') {
+-        stream.handle.close();
+-      }
+-    }
++    closeStdioPipes(stdio);
+ 
+     this._handle.close();
+     this._handle = null;
+@@ -1037,6 +1035,16 @@ function isInternal(message) {
+ 
+ const nop = FunctionPrototype;
+ 
++// Closes the pipes that were created by getValidStdio().
++function closeStdioPipes(stdio) {
++  for (let i = 0; i < stdio.length; i++) {
++    const { type, handle } = stdio[i];
++    if (type === 'pipe' || type === 'overlapped')
++      handle?.close();
++  }
++}
++
++
+ function getValidStdio(stdio, sync) {
+   let ipc;
+   let ipcFd;
+@@ -1058,10 +1066,7 @@ function getValidStdio(stdio, sync) {
+   // (i.e. PipeWraps or fds)
+   stdio = ArrayPrototypeReduce(stdio, (acc, stdio, i) => {
+     function cleanup() {
+-      for (let i = 0; i < acc.length; i++) {
+-        if ((acc[i].type === 'pipe' || acc[i].type === 'ipc') && acc[i].handle)
+-          acc[i].handle.close();
+-      }
++      closeStdioPipes(acc);
+     }
+ 
+     // Defaults
+diff --git a/test/parallel/test-child-process-emfile-close.js b/test/parallel/test-child-process-emfile-close.js
+new file mode 100644
+index 000000000000..0780a62505e7
+--- /dev/null
++++ b/test/parallel/test-child-process-emfile-close.js
+@@ -0,0 +1,64 @@
++'use strict';
++
++// When there are not enough file descriptors to spawn a process, the pipes that
++// were already opened should be closed.
++
++const common = require('../common');
++if (common.isWindows)
++  common.skip('no RLIMIT_NOFILE on Windows');
++
++const assert = require('assert');
++const { execSync, spawn } = require('child_process');
++const fs = require('fs');
++
++if (process.argv[2] !== 'child') {
++  const [cmd, opts] = common.escapePOSIXShell`ulimit -n 64 && "${process.execPath}" "${__filename}" child`;
++  execSync(cmd, { ...opts, stdio: 'inherit' });
++  return;
++}
++
++function openAll() {
++  const fds = [];
++  try {
++    while (true) fds.push(fs.openSync(__filename));
++  } catch (err) {
++    if (err.code !== 'EMFILE') throw err;
++  }
++  return fds;
++}
++
++function closeAll(fds) {
++  for (const fd of fds) fs.closeSync(fd);
++}
++
++// Leave only a few descriptors free, which is enough for some of the pipes.
++function spawnWithFreeDescriptors(free) {
++  const fds = openAll();
++  closeAll(fds.splice(0, free));
++  const child = spawn(process.execPath, ['--version']);
++  closeAll(fds);
++  return new Promise((resolve) => {
++    child.on('error', common.mustCall((err) => {
++      assert.strictEqual(err.code, 'EMFILE');
++    }));
++    child.on('close', () => setImmediate(resolve));
++  });
++}
++
++(async () => {
++  // Some descriptors are opened once, when the first process is spawned.
++  await new Promise((resolve) => {
++    spawn(process.execPath, ['--version']).on('close', resolve);
++  });
++
++  let fds = openAll();
++  closeAll(fds);
++  const available = fds.length;
++
++  for (const free of [2, 4, 6, 7])
++    await spawnWithFreeDescriptors(free);
++
++  fds = openAll();
++  closeAll(fds);
++  assert.strictEqual(fds.length, available);
++})().then(common.mustCall());
+diff --git a/test/parallel/test-child-process-spawn-throws-close.js b/test/parallel/test-child-process-spawn-throws-close.js
+new file mode 100644
+index 000000000000..1315545c4ac4
+--- /dev/null
++++ b/test/parallel/test-child-process-spawn-throws-close.js
+@@ -0,0 +1,24 @@
++'use strict';
++
++// spawn() should not leave open pipes behind when it throws.
++
++require('../common');
++const assert = require('assert');
++const { spawn } = require('child_process');
++
++const countPipes = () =>
++  process.getActiveResourcesInfo().filter((type) => type === 'PipeWrap').length;
++const before = countPipes();
++
++for (const options of [
++  { serialization: 'invalid' },
++  { stdio: ['pipe', 'overlapped', 'invalid'] },
++  { stdio: ['pipe', 'ipc', 'ipc'] },
++  { stdio: ['pipe', 'pipe', {}] },
++]) {
++  assert.throws(() => spawn(process.execPath, options), Error);
++}
++
++process.on('exit', () => {
++  assert.strictEqual(countPipes(), before);
++});

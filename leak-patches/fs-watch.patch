@@ -1,0 +1,35 @@
+diff --git a/lib/fs.js b/lib/fs.js
+index 98bd87811ca6..9f1e58cc1424 100644
+--- a/lib/fs.js
++++ b/lib/fs.js
+@@ -3103,6 +3103,10 @@ function watch(filename, options, listener) {
+   }
+   options = getOptions(options);
+ 
++  // Validate this before the watcher is started, nobody would close it otherwise.
++  if (listener)
++    validateFunction(listener, 'listener');
++
+   // Don't make changes directly on options object
+   options = copyObject(options);
+ 
+diff --git a/test/parallel/test-fs-watch-invalid-listener.js b/test/parallel/test-fs-watch-invalid-listener.js
+new file mode 100644
+index 000000000000..f60f27cb96a5
+--- /dev/null
++++ b/test/parallel/test-fs-watch-invalid-listener.js
+@@ -0,0 +1,14 @@
++'use strict';
++
++// watch() should not leave a watcher open when it throws.
++
++require('../common');
++const assert = require('assert');
++const fs = require('fs');
++
++for (const recursive of [false, true]) {
++  assert.throws(() => fs.watch(__dirname, { recursive }, 'invalid'), {
++    code: 'ERR_INVALID_ARG_TYPE',
++  });
++}
++assert(!process.getActiveResourcesInfo().includes('FSEventWrap'));
