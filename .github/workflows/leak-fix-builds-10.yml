@@ -1,14 +1,14 @@
-name: Leak fix builds 9
+name: Leak fix builds 10
 
 # Builds Node.js once and then relinks it with each patch in leak-patches on
 # its own, so that every fix can be measured separately. Only for this fork.
 
 on:
   push:
-    branches: [ci/leak-fix-builds-9]
+    branches: [ci/leak-fix-builds-10]
 
 env:
-  FIXES: spawn pipeline-end-false run-scope stream-finished
+  FIXES: move-port unread-port
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'
   CC: sccache clang-19
@@ -65,7 +65,7 @@ jobs:
           cd "$RUNNER_TEMP/binaries" && sha256sum node-* *.patch | tee SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: leak-fix-binaries-11
+          name: leak-fix-binaries-12
           path: ${{ runner.temp }}/binaries
 
   test:
@@ -76,10 +76,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { binary: spawn, tests: "parallel/test-child-process-* sequential/test-child-process-* parallel/test-cluster-*" }
-          - { binary: pipeline-end-false, tests: "parallel/test-stream-* parallel/test-runner-* parallel/test-http-*" }
-          - { binary: run-scope, tests: "parallel/test-async-* parallel/test-diagnostics-channel-* async-hooks" }
-          - { binary: stream-finished, tests: "parallel/test-stream-* parallel/test-webstream* parallel/test-whatwg-*" }
+          - { binary: move-port, tests: "parallel/test-worker-* sequential/test-worker-* parallel/test-messag* parallel/test-structuredClone* parallel/test-blob*" }
+          - { binary: unread-port, tests: "parallel/test-worker-* sequential/test-worker-* parallel/test-messag* parallel/test-structuredClone* parallel/test-blob*" }
           - { binary: all, tests: "parallel", run: "--run=0,4" }
           - { binary: all, tests: "parallel", run: "--run=1,4" }
           - { binary: all, tests: "parallel", run: "--run=2,4" }
@@ -96,7 +94,7 @@ jobs:
           allow-prereleases: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: leak-fix-binaries-11
+          name: leak-fix-binaries-12
           path: ${{ runner.temp }}/binaries
       - name: Prepare
         env:
