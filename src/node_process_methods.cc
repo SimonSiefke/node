@@ -318,8 +318,7 @@ void GetActiveHandles(const FunctionCallbackInfo<Value>& args) {
 
   LocalVector<Value> handle_v(env->isolate());
   for (auto w : *env->handle_wrap_queue()) {
-    if (!HandleWrap::HasRef(w))
-      continue;
+    if (w->persistent().IsEmpty() || !HandleWrap::HasRef(w)) continue;
     handle_v.emplace_back(w->GetOwner());
   }
   args.GetReturnValue().Set(
