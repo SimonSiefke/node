@@ -168,11 +168,24 @@ inline void DirHandle::GCClose() {
   }, CallbackFlags::kUnrefed);
 }
 
+static void CloseDirSync(uv_dir_t* dir) {
+  uv_fs_t req;
+  uv_fs_closedir(nullptr, &req, dir, nullptr);
+  uv_fs_req_cleanup(&req);
+}
+
 void AfterClose(uv_fs_t* req) {
   FSReqBase* req_wrap = FSReqBase::from_req(req);
   FSReqAfterScope after(req_wrap, req);
   FS_DIR_ASYNC_TRACE_END1(
       req->fs_type, req_wrap, "result", static_cast<int>(req->result))
+  // Requests that have not started yet are canceled when the environment is
+  // shutting down. The directory still has to be closed then.
+  if (req->result == UV_ECANCELED) {
+    uv_dir_t* dir = static_cast<uv_dir_t*>(req->ptr);
+    req->ptr = nullptr;
+    CloseDirSync(dir);
+  }
   if (after.Proceed())
     req_wrap->Resolve(Undefined(req_wrap->env()->isolate()));
 }
@@ -326,16 +339,17 @@ void AfterOpenDir(uv_fs_t* req) {
   FSReqAfterScope after(req_wrap, req);
   FS_DIR_ASYNC_TRACE_END1(
       req->fs_type, req_wrap, "result", static_cast<int>(req->result))
-  if (!after.Proceed()) {
-    return;
+  uv_dir_t* dir =
+      req->result < 0 ? nullptr : static_cast<uv_dir_t*>(req->ptr);
+  if (after.Proceed()) {
+    DirHandle* handle = DirHandle::New(req_wrap->env(), dir);
+    if (handle != nullptr) {
+      req_wrap->Resolve(handle->object().As<Value>());
+      return;
+    }
   }
-
-  Environment* env = req_wrap->env();
-
-  uv_dir_t* dir = static_cast<uv_dir_t*>(req->ptr);
-  DirHandle* handle = DirHandle::New(env, dir);
-
-  req_wrap->Resolve(handle->object().As<Value>());
+  // The environment is shutting down: nothing will receive the directory.
+  if (dir != nullptr) CloseDirSync(dir);
 }
 
 static void OpenDir(const FunctionCallbackInfo<Value>& args) {
