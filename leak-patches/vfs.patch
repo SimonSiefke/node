@@ -1,0 +1,112 @@
+diff --git a/lib/internal/modules/cjs/loader.js b/lib/internal/modules/cjs/loader.js
+index 0ce49516f9c9..045654afae6a 100644
+--- a/lib/internal/modules/cjs/loader.js
++++ b/lib/internal/modules/cjs/loader.js
+@@ -24,6 +24,7 @@
+ const {
+   ArrayIsArray,
+   ArrayPrototypeFilter,
++  ArrayPrototypeForEach,
+   ArrayPrototypeIncludes,
+   ArrayPrototypeIndexOf,
+   ArrayPrototypeJoin,
+@@ -38,6 +39,7 @@ const {
+   Error,
+   FunctionPrototypeCall,
+   JSONParse,
++  MapPrototypeForEach,
+   ObjectDefineProperty,
+   ObjectFreeze,
+   ObjectGetOwnPropertyDescriptor,
+@@ -296,7 +298,29 @@ function stat(filename) {
+  * @param {string} mountPoint Absolute mount-point path
+  */
+ function purgeModuleCachesForPrefix(mountPoint) {
++  // Modules that stay loaded list the ones they required as children.
++  const isPurged = (filename) =>
++    typeof filename === 'string' && StringPrototypeStartsWith(filename, mountPoint + path.sep);
++  const purgeChildren = (parent) => {
++    if (ArrayIsArray(parent?.children)) {
++      parent.children = ArrayPrototypeFilter(parent.children, (child) => !isPurged(child?.filename));
++    }
++  };
++  ArrayPrototypeForEach(ObjectKeys(Module._cache), (filename) => {
++    const module = Module._cache[filename];
++    if (isPurged(filename)) {
++      // The parents are not in the cache if they were made by createRequire().
++      purgeChildren(module?.[kFirstModuleParent]);
++      purgeChildren(module?.[kLastModuleParent]);
++    } else {
++      purgeChildren(module);
++    }
++  });
+   cleanForVfsPrefix(Module._cache, mountPoint);
++  cleanForVfsPrefix(relativeResolveCache, mountPoint);
++  MapPrototypeForEach(relativeResolveCache, (filenames) => {
++    cleanForVfsPrefix(filenames, mountPoint, true);
++  });
+   // Module._pathCache keys are `request\0parent` tokens; match on value.
+   cleanForVfsPrefix(Module._pathCache, mountPoint, true);
+   if (statCache !== null) { cleanForVfsPrefix(statCache, mountPoint); }
+diff --git a/lib/internal/modules/esm/module_map.js b/lib/internal/modules/esm/module_map.js
+index 9020768abffd..86d5797debb0 100644
+--- a/lib/internal/modules/esm/module_map.js
++++ b/lib/internal/modules/esm/module_map.js
+@@ -123,6 +123,10 @@ class LoadCache extends SafeMap {
+     const cached = super.get(url);
+     if (cached) {
+       cached[type] = undefined;
++      for (const key in cached) {
++        if (cached[key] !== undefined) { return; }
++      }
++      super.delete(url);
+     }
+   }
+ }
+diff --git a/test/parallel/test-vfs-unmount-gc.js b/test/parallel/test-vfs-unmount-gc.js
+new file mode 100644
+index 000000000000..1e92f0c2384b
+--- /dev/null
++++ b/test/parallel/test-vfs-unmount-gc.js
+@@ -0,0 +1,41 @@
++// Flags: --expose-gc --disable-warning=ExperimentalWarning --expose-internals
++'use strict';
++
++// Modules loaded from a VFS should be garbage collected after it is unmounted,
++// also when the modules that loaded them stay loaded.
++
++const common = require('../common');
++const { gcUntil } = require('../common/gc');
++const assert = require('assert');
++const { createRequire } = require('module');
++const { pathToFileURL } = require('url');
++const vfs = require('node:vfs');
++const { getOrInitializeCascadedLoader } = require('internal/modules/esm/loader');
++
++const loaders = {
++  'require()': (filename) => require(filename),
++  'createRequire()': createRequire(__filename),
++  'import()': (filename) => import(pathToFileURL(filename)),
++};
++
++(async () => {
++  const { loadCache } = getOrInitializeCascadedLoader();
++  for (const [name, load] of Object.entries(loaders)) {
++    const { length } = module.children;
++    const refs = [];
++    let size;
++    for (let i = 0; i < 10; i++) {
++      const fs = vfs.create();
++      fs.writeFileSync('/index.js', 'exports.value = {}; require("./dependency.js");');
++      fs.writeFileSync('/dependency.js', '');
++      const mountPoint = fs.mount();
++      size ??= loadCache.size;
++      refs.push(new WeakRef((await load(`${mountPoint}/index.js`)).value));
++      fs.unmount();
++    }
++    // The last module can still be referenced from the stack.
++    await gcUntil(name, () => refs.filter((ref) => ref.deref()).length <= 1);
++    assert.strictEqual(module.children.length, length);
++    assert.strictEqual(loadCache.size, size);
++  }
++})().then(common.mustCall());

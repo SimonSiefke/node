@@ -1,0 +1,97 @@
+diff --git a/deps/uvwasi/src/fd_table.c b/deps/uvwasi/src/fd_table.c
+index 881d192ff3a3..5f4825658f44 100644
+--- a/deps/uvwasi/src/fd_table.c
++++ b/deps/uvwasi/src/fd_table.c
+@@ -51,6 +51,8 @@ static uvwasi_errno_t uvwasi__insert_stdio(uvwasi_t* uvwasi,
+   if (wrap->id != expected)
+     err = UVWASI_EBADF;
+ 
++  wrap->is_stdio = 1;
++
+   uv_mutex_unlock(&wrap->mutex);
+   return err;
+ }
+@@ -171,6 +173,7 @@ uvwasi_errno_t uvwasi_fd_table_insert(uvwasi_t* uvwasi,
+   entry->rights_base = rights_base;
+   entry->rights_inheriting = rights_inheriting;
+   entry->preopen = preopen;
++  entry->is_stdio = 0;
+ 
+   if (wrap != NULL) {
+     uv_mutex_lock(&entry->mutex);
+@@ -240,6 +243,7 @@ error_exit:
+ 
+ void uvwasi_fd_table_free(uvwasi_t* uvwasi, struct uvwasi_fd_table_t* table) {
+   struct uvwasi_fd_wrap_t* entry;
++  uv_fs_t req;
+   uint32_t i;
+ 
+   if (uvwasi == NULL || table == NULL)
+@@ -251,6 +255,12 @@ void uvwasi_fd_table_free(uvwasi_t* uvwasi, struct uvwasi_fd_table_t* table) {
+     if (entry == NULL)
+       continue;
+ 
++    /* The stdio descriptors belong to the embedder. */
++    if (!entry->is_stdio && entry->sock == NULL) {
++      uv_fs_close(NULL, &req, entry->fd, NULL);
++      uv_fs_req_cleanup(&req);
++    }
++
+     uv_mutex_destroy(&entry->mutex);
+     uvwasi__free(uvwasi, entry);
+   }
+diff --git a/deps/uvwasi/src/fd_table.h b/deps/uvwasi/src/fd_table.h
+index 9a7a825bc85d..e3cfba053621 100644
+--- a/deps/uvwasi/src/fd_table.h
++++ b/deps/uvwasi/src/fd_table.h
+@@ -19,6 +19,7 @@ struct uvwasi_fd_wrap_t {
+   uvwasi_rights_t rights_base;
+   uvwasi_rights_t rights_inheriting;
+   int preopen;
++  int is_stdio;
+   uv_mutex_t mutex;
+ };
+ 
+diff --git a/test/wasi/test-wasi-preopens-gc.js b/test/wasi/test-wasi-preopens-gc.js
+new file mode 100644
+index 000000000000..fd436e3dbb38
+--- /dev/null
++++ b/test/wasi/test-wasi-preopens-gc.js
+@@ -0,0 +1,37 @@
++// Flags: --expose-gc
++'use strict';
++
++// The preopened directories should be closed when a WASI instance is garbage
++// collected, but not the stdio descriptors.
++
++const common = require('../common');
++const { gcUntil } = require('../common/gc');
++const assert = require('assert');
++const fs = require('fs');
++const { WASI } = require('wasi');
++
++if (common.isWindows)
++  common.skip('file descriptors are not assigned in ascending order');
++
++// The lowest unused file descriptor.
++const getNextFd = () => {
++  const fd = fs.openSync(__filename);
++  fs.closeSync(fd);
++  return fd;
++};
++
++(async () => {
++  const stdout = fs.openSync(__filename);
++  const nextFd = getNextFd();
++  for (let i = 0; i < 20; i++) {
++    new WASI({ version: 'preview1', stdout, preopens: { '/a': __dirname, '/b': __dirname } });
++    assert.throws(
++      () => new WASI({ version: 'preview1', preopens: { '/a': __dirname, '/b': `${__filename}/missing` } }),
++      { code: 'UVWASI_ENOTDIR' },
++    );
++  }
++  // The last instance can still be referenced from the stack.
++  await gcUntil('preopens', () => getNextFd() <= nextFd + 2);
++  fs.fstatSync(stdout);
++  fs.closeSync(stdout);
++})().then(common.mustCall());

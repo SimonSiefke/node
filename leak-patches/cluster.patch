@@ -1,0 +1,195 @@
+diff --git a/lib/internal/cluster/primary.js b/lib/internal/cluster/primary.js
+index 6ab845c6d122..5f5a78ea99c1 100644
+--- a/lib/internal/cluster/primary.js
++++ b/lib/internal/cluster/primary.js
+@@ -23,7 +23,7 @@ const RoundRobinHandle = require('internal/cluster/round_robin_handle');
+ const SharedHandle = require('internal/cluster/shared_handle');
+ const Worker = require('internal/cluster/worker');
+ const { getInspectPort, isUsingInspector } = require('internal/util/inspector');
+-const { internal, sendHelper } = require('internal/cluster/utils');
++const { cancelCallbacks, internal, sendHelper } = require('internal/cluster/utils');
+ const cluster = new EventEmitter();
+ const intercom = new EventEmitter();
+ const SCHED_NONE = 1;
+@@ -179,6 +179,7 @@ cluster.fork = function(env) {
+      */
+     if (!worker.isConnected()) {
+       removeHandlesForWorker(worker);
++      cancelCallbacks(worker.process);
+       removeWorker(worker);
+     }
+ 
+@@ -195,6 +196,7 @@ cluster.fork = function(env) {
+      * not connected to the primary anymore.
+      */
+     removeHandlesForWorker(worker);
++    cancelCallbacks(worker.process);
+ 
+     /*
+      * Remove the worker from the workers list only
+diff --git a/lib/internal/cluster/round_robin_handle.js b/lib/internal/cluster/round_robin_handle.js
+index c2453adc8067..98e800c0d517 100644
+--- a/lib/internal/cluster/round_robin_handle.js
++++ b/lib/internal/cluster/round_robin_handle.js
+@@ -1,7 +1,6 @@
+ 'use strict';
+ 
+ const {
+-  ArrayIsArray,
+   Boolean,
+   SafeMap,
+ } = primordials;
+@@ -101,14 +100,18 @@ RoundRobinHandle.prototype.distribute = function(err, handle) {
+   if (err) {
+     return;
+   }
++  if (this.handle === null) {
++    handle.close();  // No worker is listening anymore.
++    return;
++  }
+   append(this.handles, handle);
+-  // eslint-disable-next-line node-core/no-array-destructuring
+-  const [ workerEntry ] = this.free; // this.free is a SafeMap
+ 
+-  if (ArrayIsArray(workerEntry)) {
+-    const { 0: workerId, 1: worker } = workerEntry;
++  for (const { 0: workerId, 1: worker } of this.free) {
+     this.free.delete(workerId);
+-    this.handoff(worker);
++    if (worker.process.connected) {
++      this.handoff(worker);
++      break;
++    }
+   }
+ };
+ 
+diff --git a/lib/internal/cluster/utils.js b/lib/internal/cluster/utils.js
+index 585185fda79b..9939c53894e3 100644
+--- a/lib/internal/cluster/utils.js
++++ b/lib/internal/cluster/utils.js
+@@ -8,6 +8,7 @@ const {
+ module.exports = {
+   sendHelper,
+   internal,
++  cancelCallbacks,
+ };
+ 
+ const callbacks = new SafeMap();
+@@ -22,12 +23,23 @@ function sendHelper(proc, message, handle, cb) {
+   message = { cmd: 'NODE_CLUSTER', ...message, seq };
+ 
+   if (typeof cb === 'function')
+-    callbacks.set(seq, cb);
++    callbacks.set(seq, { proc, cb });
+ 
+   seq += 1;
+   return proc.send(message, handle);
+ }
+ 
++// Calls the callbacks of messages that `proc` did not acknowledge before it
++// disconnected or exited, as if it had declined them.
++function cancelCallbacks(proc) {
++  for (const { 0: key, 1: callback } of callbacks) {
++    if (callback.proc === proc) {
++      callbacks.delete(key);
++      callback.cb({ accepted: false });
++    }
++  }
++}
++
+ // Returns an internalMessage listener that hands off normal messages
+ // to the callback but intercepts and redirects ACK messages.
+ function internal(worker, cb) {
+@@ -41,7 +53,7 @@ function internal(worker, cb) {
+       const callback = callbacks.get(message.ack);
+ 
+       if (callback !== undefined) {
+-        fn = callback;
++        fn = callback.cb;
+         callbacks.delete(message.ack);
+       }
+     }
+diff --git a/test/parallel/test-cluster-rr-worker-killed-pending-connection.js b/test/parallel/test-cluster-rr-worker-killed-pending-connection.js
+new file mode 100644
+index 000000000000..0830ca2aed5b
+--- /dev/null
++++ b/test/parallel/test-cluster-rr-worker-killed-pending-connection.js
+@@ -0,0 +1,78 @@
++'use strict';
++
++// A connection that was sent to a worker, but not accepted by it before the
++// worker was killed, should be sent to another worker or closed.
++
++const common = require('../common');
++
++if (common.isWindows)
++  common.skip('the worker is stopped with SIGSTOP');
++
++const assert = require('assert');
++const cluster = require('cluster');
++const net = require('net');
++const { once } = require('events');
++
++cluster.schedulingPolicy = cluster.SCHED_RR;
++
++if (cluster.isWorker) {
++  net.createServer((socket) => socket.end('ok')).listen(+process.env.TEST_PORT, '127.0.0.1');
++  return;
++}
++
++const getHandles = () => process.getActiveResourcesInfo().filter((name) => name === 'TCPSocketWrap').length;
++
++async function fork(port) {
++  const worker = cluster.fork({ TEST_PORT: port });
++  const [{ port: actualPort }] = await once(worker, 'listening');
++  return { worker, port: actualPort };
++}
++
++async function kill(worker) {
++  const exited = once(worker, 'exit');
++  worker.process.kill('SIGKILL');
++  await exited;
++}
++
++(async () => {
++  // Use a fixed port, so that both workers share it.
++  const server = net.createServer().listen(0, '127.0.0.1');
++  await once(server, 'listening');
++  const { port } = server.address();
++  server.close();
++  await once(server, 'close');
++
++  {
++    // The only worker is killed.
++    const { worker } = await fork(port);
++    worker.process.kill('SIGSTOP');
++    const client = net.connect(port, '127.0.0.1');
++    client.on('error', () => {});
++    client.resume();
++    const closed = once(client, 'close');
++    await once(client, 'connect');
++    // Wait until the primary has accepted the connection.
++    while (getHandles() < 2) await new Promise(setImmediate);
++    await kill(worker);
++    await closed;
++    assert.strictEqual(getHandles(), 0);
++  }
++
++  {
++    // Another worker is still running.
++    const { worker } = await fork(port);
++    worker.process.kill('SIGSTOP');
++    const client = net.connect(port, '127.0.0.1');
++    client.setEncoding('utf8');
++    const response = once(client, 'data');
++    await once(client, 'connect');
++    while (getHandles() < 2) await new Promise(setImmediate);
++    const { worker: otherWorker } = await fork(port);
++    await kill(worker);
++    assert.deepStrictEqual(await response, ['ok']);
++    await once(client, 'close');
++    otherWorker.disconnect();
++    await once(otherWorker, 'exit');
++    assert.strictEqual(getHandles(), 0);
++  }
++})().then(common.mustCall());

@@ -1,14 +1,14 @@
-name: Leak fix builds 3
+name: Leak fix builds 4
 
 # Builds Node.js once and then relinks it with each patch in leak-patches on
 # its own, so that every fix can be measured separately. Only for this fork.
 
 on:
   push:
-    branches: [ci/leak-fix-builds-3]
+    branches: [ci/leak-fix-builds-4]
 
 env:
-  FIXES: readable
+  FIXES: cluster ipc-channel vfs wasi
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'
   CC: sccache clang-19
@@ -65,7 +65,7 @@ jobs:
           cd "$RUNNER_TEMP/binaries" && sha256sum node-* *.patch | tee SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: leak-fix-binaries-5
+          name: leak-fix-binaries-6
           path: ${{ runner.temp }}/binaries
 
   test:
@@ -76,12 +76,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { binary: readable, tests: "parallel/test-stream* parallel/test-net-* parallel/test-http-* parallel/test-http2-* parallel/test-fs-* parallel/test-zlib* parallel/test-tls-* parallel/test-child-process-*" }
+          - { binary: cluster, tests: "parallel/test-cluster-* sequential/test-cluster-* parallel/test-net-* parallel/test-dgram-cluster-*" }
+          - { binary: ipc-channel, tests: "parallel/test-child-process-* sequential/test-child-process-* parallel/test-cluster-* parallel/test-net-* parallel/test-dgram-*" }
+          - { binary: vfs, tests: "parallel/test-vfs-* parallel/test-module-* parallel/test-require-* es-module" }
+          - { binary: wasi, tests: "wasi parallel/test-permission-wasi*" }
           - { binary: all, tests: "parallel", run: "--run=0,4" }
           - { binary: all, tests: "parallel", run: "--run=1,4" }
           - { binary: all, tests: "parallel", run: "--run=2,4" }
           - { binary: all, tests: "parallel", run: "--run=3,4" }
-          - { binary: all, tests: "sequential es-module test-runner" }
+          - { binary: all, tests: "sequential es-module test-runner wasi" }
     name: test ${{ matrix.binary }} ${{ matrix.run }} ${{ matrix.tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -93,7 +96,7 @@ jobs:
           allow-prereleases: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: leak-fix-binaries-5
+          name: leak-fix-binaries-6
           path: ${{ runner.temp }}/binaries
       - name: Prepare
         env:
@@ -128,47 +131,3 @@ jobs:
           set -f
           python3 tools/test.py -j 4 -p actions $RUN --flaky-tests=dontcare --shell "$RUNNER_TEMP/fixed/node" $TESTS
 
-  asan:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    env:
-      ASAN_OPTIONS: detect_leaks=0
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Clang and Ninja
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y "clang-$CLANG_VERSION" "llvm-$CLANG_VERSION" ninja-build
-      - name: Install Rust
-        run: rustup override set "$RUSTC_VERSION"
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: '3.15'
-          allow-prereleases: true
-      - uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
-        with:
-          version: v0.19.0
-      - name: Build with and without the sqlite fix
-        run: |
-          ./configure --ninja --enable-asan --v8-enable-temporal-support
-          ninja -C out/Release node
-          mkdir "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/fixed"
-          cp out/Release/node "$RUNNER_TEMP/baseline/node"
-          git apply leak-patches/sqlite.patch
-          ninja -C out/Release node
-          cp out/Release/node "$RUNNER_TEMP/fixed/node"
-      - name: Session test without the fix
-        continue-on-error: true
-        run: python3 tools/test.py -j 4 -t 300 --repeat 40 --shell "$RUNNER_TEMP/baseline/node" parallel/test-sqlite-session
-      - name: Session test with the fix
-        if: always()
-        continue-on-error: true
-        run: python3 tools/test.py -j 4 -t 300 --repeat 40 --shell "$RUNNER_TEMP/fixed/node" parallel/test-sqlite-session
-      - name: New test with the fix
-        if: always()
-        run: python3 tools/test.py -j 4 -t 300 --repeat 20 --shell "$RUNNER_TEMP/fixed/node" parallel/test-sqlite-gc
-      - name: All sqlite tests with the fix
-        if: always()
-        run: python3 tools/test.py -j 4 -p actions -t 300 --shell "$RUNNER_TEMP/fixed/node" 'parallel/test-sqlite*' 'parallel/test-webstorage*'
