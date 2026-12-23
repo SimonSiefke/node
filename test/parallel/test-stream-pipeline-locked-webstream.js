@@ -7,10 +7,12 @@ const assert = require('assert');
 const { EventEmitter, on } = require('events');
 const { Duplex, PassThrough, Readable, Writable, pipeline } = require('stream');
 const { pipeline: pipelinePromise } = require('stream/promises');
+const { setTimeout } = require('timers/promises');
 
 // Errors that are thrown in the hooks of web streams are not reported.
 const reasons = [];
 const unexpected = [];
+let finishedFunctions = 0;
 const isLockedError = { code: 'ERR_INVALID_STATE' };
 
 function lock(stream) {
@@ -116,6 +118,87 @@ for (const stream of [
 ]) {
   testLocked(createSource(), lock(stream), common.mustCall((source) => {
     return assert.rejects(source.getReader().read(), isLockedError).then(common.mustCall());
+  }));
+}
+
+// A function that starts to read later gets the error too.
+for (const stages of [[], [new TransformStream()]]) {
+  testLocked(createSource(), lock(new TransformStream()), ...stages, common.mustCall(async (source) => {
+    await setTimeout(1);
+    await assert.rejects((source.readable ?? source).getReader().read(), isLockedError);
+    finishedFunctions++;
+  }));
+}
+
+// A Node.js stream that a later function returns is destroyed.
+{
+  const returned = new PassThrough();
+  returned.on('close', common.mustCall());
+  testLocked(createSource(), lock(new TransformStream()), () => returned, new PassThrough());
+}
+
+// A locked pair in the middle is destroyed, although it has data to read.
+for (const readableType of [undefined, 'bytes']) {
+  const duplex = new Duplex({
+    read() { setImmediate(() => this.push('a')); },
+    write(chunk, encoding, callback) { callback(); },
+  });
+  duplex.on('close', common.mustCall());
+  testLocked(createSource(), lock(Duplex.toWeb(duplex, { readableType })), common.mustCall(async (source) => {
+    await assert.rejects(source.getReader().read(), isLockedError);
+    finishedFunctions++;
+  }));
+}
+
+// The owner of a separate writable side can still write to it.
+{
+  const chunks = [];
+  const pair = {
+    readable: new ReadableStream(),
+    writable: new WritableStream({ write(chunk) { chunks.push(chunk); } }),
+  };
+  const writer = pair.writable.getWriter();
+  pipeline(createSource(), pair, new PassThrough(), common.mustCall((err) => {
+    assert.throws(() => { throw err; }, isLockedError);
+    setImmediate(common.mustCall(() => {
+      writer.write('a').then(common.mustCall(() => {
+        assert.deepStrictEqual(chunks, ['a']);
+      }));
+    }));
+  }));
+}
+
+// The owner of a locked last stream can still use it.
+{
+  const stream = new TransformStream();
+  const writer = stream.writable.getWriter();
+  pipeline(createSource(), stream, common.mustCall((err) => {
+    assert.throws(() => { throw err; }, isLockedError);
+    setImmediate(common.mustCall(() => {
+      writer.write('a').then(common.mustCall());
+      stream.readable.getReader().read().then(common.mustCall(({ value }) => {
+        assert.strictEqual(value, 'a');
+      }));
+    }));
+  }));
+}
+
+// A write that waits for a reader is rejected.
+{
+  const stream = new TransformStream();
+  const writer = stream.writable.getWriter();
+  assert.rejects(writer.write('a'), isLockedError).then(common.mustCall());
+  setImmediate(common.mustCall(() => {
+    testLocked(createSource(), stream, new PassThrough());
+  }));
+}
+
+// The destination is aborted, also if the pipeline is started in a microtask
+// and the locked stream has already ended.
+{
+  const stream = new TransformStream();
+  pipelinePromise(createSource(), stream, new WritableStream()).then(common.mustCall(() => {
+    testLocked(createSource(), stream, createWebDestination());
   }));
 }
 
@@ -228,7 +311,8 @@ pipeline(createSource(), new TransformStream().readable, new PassThrough(), comm
 
 process.on('exit', () => {
   assert.deepStrictEqual(unexpected, []);
+  assert.strictEqual(finishedFunctions, 4);
   // A source that is already being read is canceled without a reason.
   assert.strictEqual(reasons.filter((reason) => reason === undefined).length, 1);
-  assert.strictEqual(reasons.filter((reason) => reason?.code === 'ERR_INVALID_STATE').length, 9);
+  assert.strictEqual(reasons.filter((reason) => reason?.code === 'ERR_INVALID_STATE').length, 10);
 });
