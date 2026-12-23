@@ -19,6 +19,7 @@ struct uvwasi_fd_wrap_t {
   uvwasi_rights_t rights_base;
   uvwasi_rights_t rights_inheriting;
   int preopen;
+  int is_stdio;
   uv_mutex_t mutex;
 };
 

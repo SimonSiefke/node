@@ -389,8 +389,12 @@ uvwasi_errno_t uvwasi_init(uvwasi_t* uvwasi, const uvwasi_options_t* options) {
     uv_fs_req_cleanup(&realpath_req);
     uv_fs_req_cleanup(&open_req);
 
-    if (err != UVWASI_ESUCCESS)
+    if (err != UVWASI_ESUCCESS) {
+      /* The descriptor is not in the table, so it is not closed there. */
+      uv_fs_close(NULL, &open_req, r, NULL);
+      uv_fs_req_cleanup(&open_req);
       goto exit;
+    }
   }
 
   if (options->preopen_socketc > 0) {
@@ -797,7 +801,11 @@ uvwasi_errno_t uvwasi_fd_close(uvwasi_t* uvwasi, uvwasi_fd_t fd) {
   if (err != UVWASI_ESUCCESS)
     goto exit;
 
-  if (wrap->sock == NULL) {
+  if (wrap->is_stdio) {
+    /* The stdio descriptors belong to the embedder. */
+    r = 0;
+    uv_mutex_unlock(&wrap->mutex);
+  } else if (wrap->sock == NULL) {
     r = uv_fs_close(NULL, &req, wrap->fd, NULL);
     uv_mutex_unlock(&wrap->mutex);
     uv_fs_req_cleanup(&req);
@@ -810,12 +818,10 @@ uvwasi_errno_t uvwasi_fd_close(uvwasi_t* uvwasi, uvwasi_fd_t fd) {
     }
   }
 
-  if (r != 0) {
-    err = uvwasi__translate_uv_error(r);
-    goto exit;
-  }
-
+  /* The descriptor cannot be used anymore, even if closing it failed. */
   err = uvwasi_fd_table_remove_nolock(uvwasi, uvwasi->fds, fd);
+  if (r != 0)
+    err = uvwasi__translate_uv_error(r);
 
 exit:
   uvwasi_fd_table_unlock(uvwasi->fds);
