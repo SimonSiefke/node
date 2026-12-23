@@ -6,8 +6,16 @@
 const common = require('../common');
 const assert = require('assert');
 const { once } = require('events');
+const { setImmediate } = require('timers/promises');
 const { Worker } = require('worker_threads');
 
+// Message ports are async handles. These ones are unreferenced, so they are not
+// listed by process.getActiveResourcesInfo().
+function countAsyncHandles() {
+  return process.report.getReport().libuv.filter(({ type }) => type === 'async').length;
+}
+
+const handlesBefore = countAsyncHandles();
 const pipes = [];
 process.stdout.on('pipe', (stream) => pipes.push(stream));
 process.stderr.on('pipe', (stream) => pipes.push(stream));
@@ -22,6 +30,11 @@ Promise.all(pipes.map((stream) => once(stream, 'end'))).then(common.mustCall(() 
   assert.strictEqual(process.stderr.listenerCount('unpipe'), 0);
 }));
 
-process.on('exit', () => {
-  assert(!process.getActiveResourcesInfo().includes('MessagePort'));
-});
+(async () => {
+  // The other side of a closed port is closed in a later event loop iteration.
+  // Don't wait for long, garbage collection would close the ports too.
+  for (let i = 0; i < 10; i++) {
+    await setImmediate();
+  }
+  assert.strictEqual(countAsyncHandles(), handlesBefore);
+})().then(common.mustCall());
