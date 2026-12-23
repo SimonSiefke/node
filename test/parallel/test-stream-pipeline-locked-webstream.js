@@ -71,6 +71,29 @@ testLocked(createWebSource(), new TransformStream(), lock(new TransformStream())
 testLocked(createWebSource(), passThrough, lock(new TransformStream()).writable);
 testLocked(createSource(), new TransformStream(), passThrough, lock(new TransformStream()).writable);
 
+// All streams that the pipeline writes to are aborted.
+testLocked(createSource(), { readable: new ReadableStream(), writable: createWebDestination() },
+           { readable: new ReadableStream(), writable: createWebDestination() },
+           lock(new TransformStream()).writable);
+
+// A function returns a stream that reads from the source.
+testLocked(new ReadableStream({ cancel: common.mustCall() }),
+           (source) => source.pipeThrough(new TransformStream()),
+           lock(new TransformStream()).writable);
+testLocked(createSource(), (source) => source.compose(passThrough), lock(new TransformStream()).writable);
+
+{
+  const source = new ReadableStream({ cancel: common.mustCall() });
+  testLocked(() => source, (source) => source.pipeThrough(new TransformStream()),
+             lock(new TransformStream()).writable);
+}
+
+{
+  const returned = new PassThrough();
+  returned.on('close', common.mustCall());
+  testLocked(createSource(), (source) => source.pipe(returned), lock(new TransformStream()).writable);
+}
+
 // An iterator is closed.
 {
   const emitter = new EventEmitter();
@@ -85,6 +108,16 @@ testLocked(createSource(), lock(new TransformStream()), new PassThrough());
 testLocked(createWebSource(), lock(new TransformStream()), createWebDestination());
 testLocked(createSource(), lock(new TransformStream()), passThrough);
 testLocked(createSource(), lock(Duplex.toWeb(new PassThrough(), { readableType: 'bytes' })), new PassThrough());
+
+// A function that reads from the locked stream ends.
+for (const stream of [
+  new TransformStream(),
+  { readable: new ReadableStream(), writable: new WritableStream() },
+]) {
+  testLocked(createSource(), lock(stream), common.mustCall((source) => {
+    return assert.rejects(source.getReader().read(), isLockedError).then(common.mustCall());
+  }));
+}
 
 // The last stream is not ended if `end` is false.
 {
@@ -148,7 +181,33 @@ testLocked(createSource(), lock(new TransformStream()), {
   readable.pipeTo(new WritableStream()).then(common.mustCall());
 }
 
+// The array of streams is used again.
+{
+  const streams = [createSource(), lock(new TransformStream()).writable];
+  pipeline(streams, common.mustCall((err) => {
+    assert.throws(() => { throw err; }, isLockedError);
+  }));
+  streams[0] = new ReadableStream({ cancel: () => unexpected.push('cancel') });
+}
+
+// A stream that has already ended is not destroyed, also if the pipeline is
+// started in a microtask.
+{
+  const socket = new Duplex({ read() { this.push(null); }, write() {} });
+  socket.resume().on('end', common.mustCall(() => queueMicrotask(common.mustCall(() => {
+    pipeline(socket, new PassThrough(), lock(new TransformStream()).writable, common.mustCall((err) => {
+      assert.throws(() => { throw err; }, isLockedError);
+      assert.strictEqual(socket.destroyed, false);
+    }));
+  }))));
+}
+
 // A stream that is not writable at all.
+pipeline(createSource(), new TransformStream().readable, common.mustCall((source) => {
+  return assert.rejects(source.getReader().read(), TypeError).then(common.mustCall());
+}), common.mustCall((err) => {
+  assert.strictEqual(err.name, 'TypeError');
+}));
 pipeline(createSource(), new TransformStream().readable, new PassThrough(), common.mustCall((err) => {
   assert.strictEqual(err.name, 'TypeError');
 }));
@@ -171,5 +230,5 @@ process.on('exit', () => {
   assert.deepStrictEqual(unexpected, []);
   // A source that is already being read is canceled without a reason.
   assert.strictEqual(reasons.filter((reason) => reason === undefined).length, 1);
-  assert.strictEqual(reasons.filter((reason) => reason?.code === 'ERR_INVALID_STATE').length, 7);
+  assert.strictEqual(reasons.filter((reason) => reason?.code === 'ERR_INVALID_STATE').length, 9);
 });
