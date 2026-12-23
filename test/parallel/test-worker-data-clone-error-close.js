@@ -7,7 +7,11 @@ const common = require('../common');
 const assert = require('assert');
 const { once } = require('events');
 const { setImmediate } = require('timers/promises');
-const { Worker } = require('worker_threads');
+const { Worker, isMainThread } = require('worker_threads');
+
+if (!isMainThread) {
+  common.skip('The main thread closes one of the ports, which can take longer');
+}
 
 // Message ports are async handles. These ones are unreferenced, so they are not
 // listed by process.getActiveResourcesInfo().
@@ -32,7 +36,8 @@ Promise.all(pipes.map((stream) => once(stream, 'end'))).then(common.mustCall(() 
 
 (async () => {
   // The other side of a closed port is closed in a later event loop iteration.
-  // Don't wait for long, garbage collection would close the ports too.
+  // Don't wait for long, garbage collection of the worker would close its port
+  // too.
   for (let i = 0; i < 10; i++) {
     await setImmediate();
   }
