@@ -1,1 +1,1 @@
-parallel/test-abort* parallel/test-stream-* parallel/test-events* wpt/test-abort
+parallel/test-stream* parallel/test-net-* parallel/test-repl* parallel/test-stdin* sequential/test-net* sequential/test-stream*

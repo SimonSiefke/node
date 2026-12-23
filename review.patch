@@ -1,321 +1,299 @@
-diff --git a/lib/internal/abort_controller.js b/lib/internal/abort_controller.js
-index 279e4bc0fb6d..8aec99771b88 100644
---- a/lib/internal/abort_controller.js
-+++ b/lib/internal/abort_controller.js
-@@ -116,6 +116,45 @@ const dependantSignalsCleanupRegistry = new SafeFinalizationRegistry(
+diff --git a/doc/api/stream.md b/doc/api/stream.md
+index a676b98923df..01b39df9c658 100644
+--- a/doc/api/stream.md
++++ b/doc/api/stream.md
+@@ -641,7 +641,8 @@ on a [`Readable`][] stream, removing this [`Writable`][] from its set of
+ destinations.
  
- const gcPersistentSignals = new SafeSet();
+ This is also emitted in case this [`Writable`][] stream emits an error when a
+-[`Readable`][] stream pipes into it.
++[`Readable`][] stream pipes into it, and when the [`Readable`][] stream is
++destroyed before it ended.
  
-+// Keeps a timeout or composite signal that has listeners alive until it aborts.
-+// A composite signal is held by its sources, rather than globally, so that it
-+// can be collected together with them when a listener refers to a source.
-+// This relies on a source being held by whatever aborts it. A source that is
-+// only reachable from a listener and through a WeakRef to its controller, for
-+// example the signal of a fetch Request, can be collected before it aborts.
-+// Timeout signals are aborted by a timer and foreign sources can't hold
-+// anything, so those are held globally. See also holdDependantsGlobally().
-+function persistSignal(signal) {
-+  if (signal[kTimeout] || signal[kForeignSources]?.size > 0) {
-+    gcPersistentSignals.add(signal);
+ ```js
+ const writer = getWritableStreamSomehow();
+@@ -1548,7 +1549,8 @@ reader.on('end', () => {
+ One important caveat is that if the `Readable` stream emits an error during
+ processing, the `Writable` destination _is not closed_ automatically. If an
+ error occurs, it will be necessary to _manually_ close each stream in order
+-to prevent memory leaks.
++to prevent memory leaks. The destination is unpiped when the `Readable` stream
++closes after it was destroyed.
+ 
+ The [`process.stderr`][] and [`process.stdout`][] `Writable` streams are never
+ closed until the Node.js process exits, regardless of the specified options.
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 8fe29e940571..efba620a2d6e 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -389,7 +389,6 @@ function Readable(options) {
+ }
+ 
+ Readable.prototype.destroy = destroyImpl.destroy;
+-Readable.prototype._undestroy = destroyImpl.undestroy;
+ Readable.prototype._destroy = function(err, cb) {
+   cb(err);
+ };
+@@ -1026,6 +1025,20 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+   else
+     src.once('end', endFn);
+ 
++  // A source that is destroyed never emits 'end'. Stop piping when it closes, so
++  // that a destination that lives longer than the source does not keep it.
++  // Some streams emit 'close' before 'end' without being destroyed, and those
++  // still have data to deliver.
++  function onsrcclose() {
++    if (!cleanedUp && state.destroyed && (state[kState] & kEndEmitted) === 0) {
++      unpipe();
++      // Some sources can be used again, like a net.Socket that reconnects.
++      state.closedPipes ??= [];
++      state.closedPipes.push({ __proto__: null, dest, pipeOpts });
++    }
++  }
++  src.on('close', onsrcclose);
++
+   dest.on('unpipe', onunpipe);
+   function onunpipe(readable, unpipeInfo) {
+     debug('onunpipe');
+@@ -1057,6 +1070,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+     dest.removeListener('unpipe', onunpipe);
+     src.removeListener('end', onend);
+     src.removeListener('end', unpipe);
++    src.removeListener('close', onsrcclose);
+     src.removeListener('data', ondata);
+ 
+     cleanedUp = true;
+@@ -1196,6 +1210,9 @@ Readable.prototype.unpipe = function(dest) {
+   const state = this._readableState;
+   const unpipeInfo = { hasUnpiped: false };
+ 
++  if (state.closedPipes !== undefined && (!dest || !state.pipes.includes(dest)))
++    removeClosedPipe(state, dest);
++
+   // If we're not piping anywhere, then do nothing.
+   if (state.pipes.length === 0)
+     return this;
+@@ -1229,6 +1246,31 @@ Readable.prototype.unpipe = function(dest) {
+   return this;
+ };
+ 
++// Forget one pipe to `dest`, or all of them, of a source that was closed.
++function removeClosedPipe(state, dest) {
++  if (!dest) {
++    state.closedPipes = undefined;
 +    return;
 +  }
-+  for (const sourceSignalRef of signal[kSourceSignals]) {
-+    const sourceSignal = sourceSignalRef.deref();
-+    if (sourceSignal !== undefined) {
-+      sourceSignal[kPersistentDependants] ??= new SafeSet();
-+      sourceSignal[kPersistentDependants].add(signal);
-+    }
++  const index = state.closedPipes.findIndex((pipe) => pipe.dest === dest);
++  if (index !== -1)
++    state.closedPipes.splice(index, 1);
++}
++
++// Pipe to the destinations again that were unpiped because the source closed.
++Readable.prototype._undestroy = function() {
++  FunctionPrototypeCall(destroyImpl.undestroy, this);
++  const { closedPipes } = this._readableState;
++  if (closedPipes === undefined)
++    return;
++  this._readableState.closedPipes = undefined;
++  for (let i = 0; i < closedPipes.length; i++) {
++    const { dest, pipeOpts } = closedPipes[i];
++    if (!dest.destroyed && !dest.writableFinished)
++      this.pipe(dest, pipeOpts);
 +  }
-+}
++};
 +
-+function unpersistSignal(signal) {
-+  gcPersistentSignals.delete(signal);
-+  const sourceSignals = signal[kSourceSignals];
-+  if (sourceSignals === undefined) return;
-+  for (const sourceSignalRef of sourceSignals) {
-+    sourceSignalRef.deref()?.[kPersistentDependants]?.delete(signal);
-+  }
-+}
-+
-+// For the signal of a controller that is only aborted by a weak abort algorithm:
-+// holds the composite signals that follow it globally rather than on `signal`,
-+// as nothing else might keep `signal` alive until it aborts. This has to be
-+// called before user code can access `signal`.
-+function holdDependantsGlobally(signal) {
-+  signal[kPersistentDependants] = gcPersistentSignals;
-+}
-+
- // Each source signal is registered once, when it gets its first dependant.
- // When it is collected, remove it from the source signals of its remaining
- // dependants. Registering per source rather than per (source, dependant) pair
-@@ -147,6 +186,9 @@ const kSourceSignals = Symbol('kSourceSignals');
- // for as long as it can be aborted by them.
- const kTimeoutSources = Symbol('kTimeoutSources');
- const kDependantSignals = Symbol('kDependantSignals');
-+// The composite signals that a source keeps alive (see persistSignal()):
-+// undefined, a SafeSet, or gcPersistentSignals (see holdDependantsGlobally()).
-+const kPersistentDependants = Symbol('kPersistentDependants');
- // The sources of a composite signal that are not genuine AbortSignals (for
- // example from a polyfill): undefined, or a SafeSet of the entries following
- // them (see followForeignSignal()).
-@@ -518,7 +560,7 @@ class AbortSignal extends EventTarget {
-         if (signal[kTimeout] || (signal[kComposite] && hasAbortableSources(signal))) {
-           // Like a strong 'abort' listener, a strong abort algorithm keeps a
-           // timeout or non-empty composite signal alive until it aborts.
--          gcPersistentSignals.add(signal);
-+          persistSignal(signal);
-         }
-       }
-       return entry;
-@@ -550,7 +592,7 @@ class AbortSignal extends EventTarget {
-       }
-       if (--signal.#strongAbortAlgorithms === 0 &&
-           signal[kEvents]?.get('abort') === undefined) {
--        gcPersistentSignals.delete(signal);
-+        unpersistSignal(signal);
-       }
-     };
- 
-@@ -619,18 +661,18 @@ class AbortSignal extends EventTarget {
-           const dependentSignal = dependentSignalsToAbort[i];
-           runAbort(dependentSignal);
-           // A transitively-aborted dependent signal can never abort again, so there
--          // is no longer any reason to keep it alive. Dropping it from
--          // gcPersistentSignals lets it be collected, which in turn prunes its
-+          // is no longer any reason to keep it alive. Not persisting it
-+          // anymore lets it be collected, which in turn prunes its
-           // WeakRef from its sources' kDependantSignals sets. Otherwise, an observed
-           // composite that follows a long-lived source stays retained forever and
-           // its entry accumulates in that source's kDependantSignals.
--          gcPersistentSignals.delete(dependentSignal);
-+          unpersistSignal(dependentSignal);
-         }
-       }
- 
--      // Clean up the signal from gcPersistentSignals. Its sources are left
--      // alone: whatever keeps them alive is unrelated to this signal.
--      gcPersistentSignals.delete(signal);
-+      // The signal can't abort again. Its sources are left alone: whatever keeps
-+      // them alive is unrelated to this signal.
-+      unpersistSignal(signal);
-     };
- 
-     // To run the abort steps for an AbortSignal signal
-@@ -694,6 +736,7 @@ class AbortSignal extends EventTarget {
-     // of live signals and make the call sites that use them polymorphic.
-     this[kWeakRef] = undefined;
-     this[kDependantSignals] = undefined;
-+    this[kPersistentDependants] = undefined;
-     if (composite) {
-       this[kTimeout] = false;
-       this[kFollowing] = false;
-@@ -884,7 +927,7 @@ class AbortSignal extends EventTarget {
-       // listener, then we don't want it to be gc'd while the listener
-       // is attached and the timer still hasn't fired. So, we retain a
-       // strong ref that is held for as long as the listener is registered.
--      gcPersistentSignals.add(this);
-+      persistSignal(this);
-     }
-   }
- 
-@@ -897,7 +940,7 @@ class AbortSignal extends EventTarget {
-         type === 'abort' &&
-         size === 0 &&
-         this.#strongAbortAlgorithms === 0) {
--      gcPersistentSignals.delete(this);
-+      unpersistSignal(this);
-     }
-   }
- 
-@@ -1141,6 +1184,7 @@ module.exports = {
-   getAbortAlgorithmCount,
-   getAbortReason,
-   getControllerSignal,
-+  holdDependantsGlobally,
-   isAbortSignal,
-   isAborted,
-   removeAbortAlgorithm,
-diff --git a/lib/internal/streams/iter/utils.js b/lib/internal/streams/iter/utils.js
-index 98e0f27b7695..46a0b0681baa 100644
---- a/lib/internal/streams/iter/utils.js
-+++ b/lib/internal/streams/iter/utils.js
-@@ -60,6 +60,7 @@ const {
-   AbortController,
-   abortSignal,
-   getControllerSignal,
-+  holdDependantsGlobally,
- } = require('internal/abort_controller');
- const { RingBuffer } = require('internal/streams/iter/ringbuffer');
- 
-@@ -259,6 +260,8 @@ class PipelineAbort {
-     let controller = this.#controller;
-     if (controller === null) {
-       controller = this.#controller = new AbortController();
-+      // A pull() pipeline follows its signal with a weak abort algorithm.
-+      holdDependantsGlobally(getControllerSignal(controller));
-       if (this.aborted) abortSignal(getControllerSignal(controller), this.reason);
-     }
-     return getControllerSignal(controller);
-diff --git a/lib/internal/streams/operators.js b/lib/internal/streams/operators.js
-index a41697803681..bf5eff26fdd0 100644
---- a/lib/internal/streams/operators.js
-+++ b/lib/internal/streams/operators.js
-@@ -26,6 +26,7 @@ const {
-   AbortController,
-   AbortSignal,
-   getControllerSignal,
-+  holdDependantsGlobally,
-   signalAbort,
- } = require('internal/abort_controller');
- 
-@@ -273,6 +274,7 @@ async function reduce(reducer, initialValue, options) {
-   const signal = getControllerSignal(ac);
-   if (options?.signal) {
-     addAbortAlgorithm(options.signal, () => signalAbort(ac), this);
-+    holdDependantsGlobally(signal);
-   }
-   let gotAnyItemFromStream = false;
-   try {
-diff --git a/test/parallel/test-abortsignal-any-listener-gc.js b/test/parallel/test-abortsignal-any-listener-gc.js
+ // Set up data events if they are asked for
+ // Ensure readable listeners eventually get something.
+ Readable.prototype.on = function(ev, fn) {
+diff --git a/test/parallel/test-stream-pipe-source-destroyed.js b/test/parallel/test-stream-pipe-source-destroyed.js
 new file mode 100644
-index 000000000000..607d45c78372
+index 000000000000..df46ddda166f
 --- /dev/null
-+++ b/test/parallel/test-abortsignal-any-listener-gc.js
-@@ -0,0 +1,137 @@
-+// Flags: --expose-gc --experimental-stream-iter
++++ b/test/parallel/test-stream-pipe-source-destroyed.js
+@@ -0,0 +1,186 @@
 +'use strict';
 +
-+// A signal from AbortSignal.any() that is listened to stays alive for as long
-+// as one of its sources can abort it, and is collected together with them.
-+
 +const common = require('../common');
-+const { gcUntil } = require('../common/gc');
-+const assert = require('node:assert');
-+const { EventEmitter, once } = require('node:events');
-+const { Readable } = require('node:stream');
-+const { from, pull } = require('node:stream/iter');
-+const { test } = require('node:test');
++const assert = require('assert');
++const net = require('net');
++const { PassThrough, Readable, Writable } = require('stream');
 +
-+async function collectGarbage() {
-+  for (let i = 0; i < 5; i++) await globalThis.gc({ execution: 'async' });
++const events = ['close', 'drain', 'error', 'finish', 'unpipe'];
++const count = (stream) => events.map((event) => stream.listenerCount(event));
++
++// A destroyed source is removed from a destination that is still in use.
++{
++  const dest = new PassThrough();
++  const before = count(dest);
++  const src = new Readable({ read() {} });
++  src.pipe(dest);
++  dest.on('unpipe', common.mustCall((stream) => {
++    assert.strictEqual(stream, src);
++  }));
++  src.destroy();
++  src.on('close', common.mustCall(() => {
++    dest.removeAllListeners('unpipe');
++    assert.deepStrictEqual(count(dest), before);
++    assert.strictEqual(dest.destroyed, false);
++    assert.strictEqual(dest.writableEnded, false);
++  }));
 +}
 +
-+const cases = {
-+  'addEventListener': (controller, signal) => {
-+    signal.addEventListener('abort', () => controller);
-+  },
-+  'onabort': (controller, signal) => {
-+    signal.onabort = () => controller;
-+  },
-+  'events.once': (controller, signal) => {
-+    const emitter = new EventEmitter();
-+    emitter.controller = controller;
-+    once(emitter, 'event', { signal });
-+  },
-+};
++// The same is true when the source is destroyed while waiting for 'drain'.
++{
++  const dest = new PassThrough({ highWaterMark: 1 });
++  const before = count(dest);
++  const src = new Readable({ read() {} });
++  src.pipe(dest);
++  src.push('abc');
++  setImmediate(common.mustCall(() => {
++    assert.strictEqual(dest.listenerCount('drain'), before[1] + 1);
++    src.destroy();
++    src.on('close', common.mustCall(() => {
++      assert.deepStrictEqual(count(dest), before);
++    }));
++  }));
++}
 +
-+for (const [name, listen] of Object.entries(cases)) {
-+  test(`collects a controller used by a listener of any() (${name})`, async () => {
-+    const refs = [];
-+    for (let i = 0; i < 10; i++) {
-+      const controller = new AbortController();
-+      const other = new AbortController();
-+      listen(controller, AbortSignal.any([controller.signal, other.signal]));
-+      refs.push(new WeakRef(controller));
-+    }
-+    // The last controller can still be referenced from the stack.
-+    await gcUntil(name, () => refs.filter((ref) => ref.deref()).length <= 1);
++// A source that ends still ends the destination.
++{
++  const dest = new PassThrough();
++  Readable.from(['a', 'b']).pipe(dest);
++  dest.setEncoding('utf8');
++  let data = '';
++  dest.on('data', (chunk) => { data += chunk; });
++  dest.on('end', common.mustCall(() => assert.strictEqual(data, 'ab')));
++}
++
++// A source that emits 'close' early without being destroyed still delivers its
++// data.
++{
++  const dest = new PassThrough();
++  const src = new Readable({ read() {} });
++  src.pipe(dest);
++  src.push('ab');
++  src.push(null);
++  src.emit('close');
++  dest.setEncoding('utf8');
++  let data = '';
++  dest.on('data', (chunk) => { data += chunk; });
++  dest.on('end', common.mustCall(() => assert.strictEqual(data, 'ab')));
++}
++
++// An ended source is only unpiped when the destination has finished, also when
++// the source closes earlier.
++{
++  let finish;
++  const dest = new Writable({
++    write(chunk, encoding, callback) { callback(); },
++    final(callback) { finish = callback; },
 +  });
++  const src = Readable.from(['a']);
++  src.pipe(dest);
++  dest.on('unpipe', common.mustCall(() => {
++    assert.strictEqual(dest.writableFinished, true);
++  }));
++  src.on('close', common.mustCall(() => setImmediate(common.mustCall(() => {
++    assert.strictEqual(src._readableState.pipes.length, 1);
++    finish();
++  }))));
 +}
 +
-+// The sources of a composite signal, of which only the one of `controller` is
-+// still used. It is the first or the last one.
-+function getSources(controller, i) {
-+  const { signal } = new AbortController();
-+  return i % 2 ? [signal, controller.signal] : [controller.signal, signal];
++// The source does not keep a listener for a destination that is not used
++// anymore.
++{
++  const src = new Readable({ read() {} });
++  const before = src.listenerCount('close');
++  const dest = new PassThrough();
++  src.pipe(dest);
++  src.unpipe(dest);
++  assert.strictEqual(src.listenerCount('close'), before);
 +}
 +
-+test('keeps a composite signal with a listener while a source is alive', async () => {
-+  const controller = new AbortController();
-+  let calls = 0;
-+  for (let i = 0; i < 10; i++) {
-+    const signal = AbortSignal.any(getSources(controller, i));
-+    signal.addEventListener('abort', () => { calls++; });
-+  }
-+  await collectGarbage();
-+  controller.abort();
-+  assert.strictEqual(calls, 10);
-+});
++// A source that is used again is still piped to its destinations, except to
++// those that were unpiped or destroyed in the meantime.
++{
++  const src = new Readable({ read() {} });
++  const dest = new PassThrough();
++  const unpiped = new PassThrough();
++  const destroyed = new PassThrough();
++  src.pipe(dest, { end: false });
++  src.pipe(unpiped);
++  src.pipe(destroyed);
++  src.destroy();
++  src.on('close', common.mustCall(() => {
++    assert.strictEqual(src._readableState.pipes.length, 0);
++    src.unpipe(unpiped);
++    destroyed.destroy();
++    src._undestroy();
++    assert.deepStrictEqual(src._readableState.pipes, [dest]);
++    src.push('a');
++    src.push(null);
++    src.on('end', common.mustCall(() => {
++      assert.strictEqual(dest.read().toString(), 'a');
++      assert.strictEqual(dest.writableEnded, false);
++      assert.strictEqual(unpiped.read(), null);
++    }));
++  }));
++}
 +
-+test('keeps a composite signal used by events.once() while a source is alive', async () => {
-+  const controller = new AbortController();
-+  let calls = 0;
-+  for (let i = 0; i < 10; i++) {
-+    const signal = AbortSignal.any(getSources(controller, i));
-+    once(new EventEmitter(), 'event', { signal }).catch(() => { calls++; });
-+  }
-+  await collectGarbage();
-+  controller.abort();
-+  await new Promise(setImmediate);
-+  assert.strictEqual(calls, 10);
-+});
++// `unpipe()` without a destination also applies to a closed source.
++{
++  const src = new Readable({ read() {} });
++  src.pipe(new PassThrough());
++  src.destroy();
++  src.on('close', common.mustCall(() => {
++    src.unpipe();
++    src._undestroy();
++    assert.strictEqual(src._readableState.pipes.length, 0);
++  }));
++}
 +
-+test('releases a composite signal when events.once() is done', async () => {
-+  const controller = new AbortController();
-+  const refs = [];
-+  for (let i = 0; i < 10; i++) {
-+    const emitter = new EventEmitter();
-+    const signal = AbortSignal.any([controller.signal]);
-+    const promise = once(emitter, 'event', { signal });
-+    emitter.emit('event');
-+    await promise;
-+    refs.push(new WeakRef(signal));
-+  }
-+  await gcUntil('events.once', () => refs.filter((ref) => ref.deref()).length <= 1);
-+  controller.abort();
-+});
++// A pipe that is created in an earlier 'close' listener is not removed.
++{
++  const src = new Readable({ read() {} });
++  const dest = new PassThrough();
++  src.on('close', common.mustCall(() => {
++    src.unpipe(dest);
++    src.pipe(dest);
++    setImmediate(common.mustCall(() => {
++      assert.deepStrictEqual(src._readableState.pipes, [dest]);
++    }));
++  }));
++  src.pipe(dest);
++  src.destroy();
++}
 +
-+test('keeps a composite signal with a timeout when another source is collected', async () => {
-+  // The timer of AbortSignal.timeout() does not keep the process alive.
-+  const interval = setInterval(() => {}, 1000);
-+  const promises = [];
-+  for (let i = 0; i < 10; i++) {
-+    promises.push(new Promise((resolve) => {
-+      const timeout = AbortSignal.timeout(common.platformTimeout(200));
-+      AbortSignal.any([new AbortController().signal, timeout])
-+        .addEventListener('abort', resolve);
++// A socket that reconnects still writes to its destination once, no matter when
++// it reconnects and when the 'close' listener was added.
++for (const listenFirst of [true, false]) {
++  for (const connect of [(callback) => callback(), setImmediate]) {
++    let connections = 0;
++    const server = net.createServer(common.mustCall((connection) => {
++      connection.on('error', () => {});
++      if (++connections === 2) {
++        connection.end('hello');
++        server.close();
++      }
++    }, 2));
++    server.listen(0, common.mustCall(() => {
++      const { port } = server.address();
++      const dest = new PassThrough();
++      const socket = new net.Socket();
++      const onclose = common.mustCall(() => {
++        connect(() => socket.connect(port));
++      });
++      if (listenFirst) socket.once('close', onclose);
++      socket.pipe(dest);
++      if (!listenFirst) socket.once('close', onclose);
++      socket.connect(port);
++      socket.once('connect', common.mustCall(() => socket.destroy()));
++      let data = '';
++      dest.setEncoding('utf8');
++      dest.on('data', (chunk) => { data += chunk; });
++      dest.on('end', common.mustCall(() => {
++        assert.strictEqual(data, 'hello');
++      }));
 +    }));
 +  }
-+  await collectGarbage();
-+  await Promise.all(promises);
-+  clearInterval(interval);
-+});
-+
-+// These functions pass on a signal that is only held weakly by the signal that
-+// aborts it.
-+const weaklyHeld = {
-+  'Readable.prototype.reduce': (callback, signal) =>
-+    Readable.from([1]).reduce((_, value, options) => callback(options.signal), 0, { signal }),
-+  'stream/iter': async (callback, signal) => {
-+    for await (const _ of pull(from('a'), (_, options) => callback(options.signal), { signal }));
-+  },
-+};
-+
-+for (const [name, run] of Object.entries(weaklyHeld)) {
-+  test(`keeps a composite signal of a weakly held signal (${name})`, async () => {
-+    const controller = new AbortController();
-+    let started = 0;
-+    let calls = 0;
-+    for (let i = 0; i < 10; i++) {
-+      run((signal) => new Promise((resolve, reject) => {
-+        started++;
-+        AbortSignal.any([signal]).addEventListener('abort', () => reject(new Error('aborted')));
-+      }), controller.signal).catch(() => { calls++; });
-+    }
-+    while (started < 10) await new Promise(setImmediate);
-+    await collectGarbage();
-+    controller.abort();
-+    await new Promise(setImmediate);
-+    assert.strictEqual(calls, 10);
-+  });
 +}

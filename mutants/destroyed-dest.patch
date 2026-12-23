@@ -1,0 +1,12 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index efba620a2d6e..0434e6c83244 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1266,7 +1266,6 @@ Readable.prototype._undestroy = function() {
+   this._readableState.closedPipes = undefined;
+   for (let i = 0; i < closedPipes.length; i++) {
+     const { dest, pipeOpts } = closedPipes[i];
+-    if (!dest.destroyed && !dest.writableFinished)
+       this.pipe(dest, pipeOpts);
+   }
+ };

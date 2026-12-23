@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index efba620a2d6e..28d370936724 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1030,7 +1030,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+   // Some streams emit 'close' before 'end' without being destroyed, and those
+   // still have data to deliver.
+   function onsrcclose() {
+-    if (!cleanedUp && state.destroyed && (state[kState] & kEndEmitted) === 0) {
++    if (state.destroyed && (state[kState] & kEndEmitted) === 0) {
+       unpipe();
+       // Some sources can be used again, like a net.Socket that reconnects.
+       state.closedPipes ??= [];
