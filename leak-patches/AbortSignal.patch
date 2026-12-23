@@ -1,0 +1,166 @@
+diff --git a/lib/internal/abort_controller.js b/lib/internal/abort_controller.js
+index 279e4bc0fb6d..de7572762975 100644
+--- a/lib/internal/abort_controller.js
++++ b/lib/internal/abort_controller.js
+@@ -116,6 +116,34 @@ const dependantSignalsCleanupRegistry = new SafeFinalizationRegistry(
+ 
+ const gcPersistentSignals = new SafeSet();
+ 
++// Keeps a timeout or composite signal that has listeners alive until it aborts.
++// A composite signal is held by its sources, rather than globally, so that it
++// can be collected together with them when a listener refers to a source.
++// Timeout signals are aborted by a timer and foreign sources can't hold
++// anything, so those are held globally.
++function persistSignal(signal) {
++  if (signal[kTimeout] || signal[kForeignSources]?.size > 0) {
++    gcPersistentSignals.add(signal);
++    return;
++  }
++  for (const sourceSignalRef of signal[kSourceSignals]) {
++    const sourceSignal = sourceSignalRef.deref();
++    if (sourceSignal !== undefined) {
++      sourceSignal[kPersistentDependants] ??= new SafeSet();
++      sourceSignal[kPersistentDependants].add(signal);
++    }
++  }
++}
++
++function unpersistSignal(signal) {
++  gcPersistentSignals.delete(signal);
++  const sourceSignals = signal[kSourceSignals];
++  if (sourceSignals === undefined) return;
++  for (const sourceSignalRef of sourceSignals) {
++    sourceSignalRef.deref()?.[kPersistentDependants]?.delete(signal);
++  }
++}
++
+ // Each source signal is registered once, when it gets its first dependant.
+ // When it is collected, remove it from the source signals of its remaining
+ // dependants. Registering per source rather than per (source, dependant) pair
+@@ -147,6 +175,8 @@ const kSourceSignals = Symbol('kSourceSignals');
+ // for as long as it can be aborted by them.
+ const kTimeoutSources = Symbol('kTimeoutSources');
+ const kDependantSignals = Symbol('kDependantSignals');
++// The composite signals that a source keeps alive (see persistSignal()).
++const kPersistentDependants = Symbol('kPersistentDependants');
+ // The sources of a composite signal that are not genuine AbortSignals (for
+ // example from a polyfill): undefined, or a SafeSet of the entries following
+ // them (see followForeignSignal()).
+@@ -518,7 +548,7 @@ class AbortSignal extends EventTarget {
+         if (signal[kTimeout] || (signal[kComposite] && hasAbortableSources(signal))) {
+           // Like a strong 'abort' listener, a strong abort algorithm keeps a
+           // timeout or non-empty composite signal alive until it aborts.
+-          gcPersistentSignals.add(signal);
++          persistSignal(signal);
+         }
+       }
+       return entry;
+@@ -550,7 +580,7 @@ class AbortSignal extends EventTarget {
+       }
+       if (--signal.#strongAbortAlgorithms === 0 &&
+           signal[kEvents]?.get('abort') === undefined) {
+-        gcPersistentSignals.delete(signal);
++        unpersistSignal(signal);
+       }
+     };
+ 
+@@ -619,18 +649,18 @@ class AbortSignal extends EventTarget {
+           const dependentSignal = dependentSignalsToAbort[i];
+           runAbort(dependentSignal);
+           // A transitively-aborted dependent signal can never abort again, so there
+-          // is no longer any reason to keep it alive. Dropping it from
+-          // gcPersistentSignals lets it be collected, which in turn prunes its
++          // is no longer any reason to keep it alive. Not persisting it
++          // anymore lets it be collected, which in turn prunes its
+           // WeakRef from its sources' kDependantSignals sets. Otherwise, an observed
+           // composite that follows a long-lived source stays retained forever and
+           // its entry accumulates in that source's kDependantSignals.
+-          gcPersistentSignals.delete(dependentSignal);
++          unpersistSignal(dependentSignal);
+         }
+       }
+ 
+-      // Clean up the signal from gcPersistentSignals. Its sources are left
+-      // alone: whatever keeps them alive is unrelated to this signal.
+-      gcPersistentSignals.delete(signal);
++      // The signal can't abort again. Its sources are left alone: whatever keeps
++      // them alive is unrelated to this signal.
++      unpersistSignal(signal);
+     };
+ 
+     // To run the abort steps for an AbortSignal signal
+@@ -694,6 +724,7 @@ class AbortSignal extends EventTarget {
+     // of live signals and make the call sites that use them polymorphic.
+     this[kWeakRef] = undefined;
+     this[kDependantSignals] = undefined;
++    this[kPersistentDependants] = undefined;
+     if (composite) {
+       this[kTimeout] = false;
+       this[kFollowing] = false;
+@@ -884,7 +915,7 @@ class AbortSignal extends EventTarget {
+       // listener, then we don't want it to be gc'd while the listener
+       // is attached and the timer still hasn't fired. So, we retain a
+       // strong ref that is held for as long as the listener is registered.
+-      gcPersistentSignals.add(this);
++      persistSignal(this);
+     }
+   }
+ 
+@@ -897,7 +928,7 @@ class AbortSignal extends EventTarget {
+         type === 'abort' &&
+         size === 0 &&
+         this.#strongAbortAlgorithms === 0) {
+-      gcPersistentSignals.delete(this);
++      unpersistSignal(this);
+     }
+   }
+ 
+diff --git a/test/parallel/test-abortsignal-any-listener-gc.js b/test/parallel/test-abortsignal-any-listener-gc.js
+new file mode 100644
+index 000000000000..81a1d7eeef0d
+--- /dev/null
++++ b/test/parallel/test-abortsignal-any-listener-gc.js
+@@ -0,0 +1,43 @@
++// Flags: --expose-gc
++'use strict';
++
++require('../common');
++const { gcUntil } = require('../common/gc');
++const assert = require('node:assert');
++const { test } = require('node:test');
++
++const cases = {
++  'addEventListener': (controller, signal) => {
++    signal.addEventListener('abort', () => controller);
++  },
++  'onabort': (controller, signal) => {
++    signal.onabort = () => controller;
++  },
++};
++
++for (const [name, listen] of Object.entries(cases)) {
++  test(`collects a controller used by a listener of any() (${name})`, async () => {
++    const refs = [];
++    for (let i = 0; i < 10; i++) {
++      const controller = new AbortController();
++      const other = new AbortController();
++      listen(controller, AbortSignal.any([controller.signal, other.signal]));
++      refs.push(new WeakRef(controller));
++    }
++    // The last controller can still be referenced from the stack.
++    await gcUntil(name, () => refs.filter((ref) => ref.deref()).length <= 1);
++  });
++}
++
++test('keeps a composite signal with a listener while a source is alive', async () => {
++  const controller = new AbortController();
++  let calls = 0;
++  for (let i = 0; i < 10; i++) {
++    const other = new AbortController();
++    const signal = AbortSignal.any([other.signal, controller.signal]);
++    signal.addEventListener('abort', () => { calls++; });
++  }
++  for (let i = 0; i < 5; i++) await globalThis.gc({ execution: 'async' });
++  controller.abort();
++  assert.strictEqual(calls, 10);
++});

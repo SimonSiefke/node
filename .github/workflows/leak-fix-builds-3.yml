@@ -8,7 +8,7 @@ on:
     branches: [ci/leak-fix-builds-3]
 
 env:
-  FIXES: sqlite readable mock
+  FIXES: AbortSignal
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'
   CC: sccache clang-19
@@ -65,7 +65,7 @@ jobs:
           cd "$RUNNER_TEMP/binaries" && sha256sum node-* *.patch | tee SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: leak-fix-binaries-3
+          name: leak-fix-binaries-4
           path: ${{ runner.temp }}/binaries
 
   test:
@@ -76,9 +76,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { binary: sqlite, tests: "parallel/test-sqlite* parallel/test-permission-sqlite* parallel/test-webstorage*" }
-          - { binary: readable, tests: "parallel/test-stream* parallel/test-net-* parallel/test-http-* parallel/test-http2-* parallel/test-fs-* parallel/test-zlib* parallel/test-tls-* parallel/test-child-process-*" }
-          - { binary: mock, tests: "parallel/test-runner-*" }
+          - { binary: AbortSignal, tests: "parallel/test-abort* parallel/test-event* parallel/test-stream* parallel/test-fetch* parallel/test-webstream* parallel/test-fs-* parallel/test-timers-* parallel/test-http-* parallel/test-child-process-*" }
           - { binary: all, tests: "parallel", run: "--run=0,4" }
           - { binary: all, tests: "parallel", run: "--run=1,4" }
           - { binary: all, tests: "parallel", run: "--run=2,4" }
@@ -95,7 +93,7 @@ jobs:
           allow-prereleases: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: leak-fix-binaries-3
+          name: leak-fix-binaries-4
           path: ${{ runner.temp }}/binaries
       - name: Prepare
         env:
@@ -129,35 +127,3 @@ jobs:
         run: |
           set -f
           python3 tools/test.py -j 4 -p actions $RUN --flaky-tests=dontcare --shell "$RUNNER_TEMP/fixed/node" $TESTS
-
-  asan:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    env:
-      ASAN_OPTIONS: detect_leaks=0
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Clang and Ninja
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y "clang-$CLANG_VERSION" "llvm-$CLANG_VERSION" ninja-build
-      - name: Install Rust
-        run: rustup override set "$RUSTC_VERSION"
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: '3.15'
-          allow-prereleases: true
-      - uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
-        with:
-          version: v0.19.0
-      - name: Build
-        run: |
-          git apply leak-patches/sqlite.patch
-          ./configure --ninja --enable-asan --v8-enable-temporal-support
-          ninja -C out/Release node
-      - name: Test
-        run: |
-          python3 tools/test.py -j 4 -p actions -t 300 --flaky-tests=dontcare 'parallel/test-sqlite*' 'parallel/test-webstorage*'
-          python3 tools/test.py -j 4 -t 300 --repeat 10 parallel/test-sqlite-gc
