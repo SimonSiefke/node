@@ -1,0 +1,46 @@
+diff --git a/lib/internal/vfs/watcher.js b/lib/internal/vfs/watcher.js
+index e7662fdbcc90..dff49b8bbca7 100644
+--- a/lib/internal/vfs/watcher.js
++++ b/lib/internal/vfs/watcher.js
+@@ -646,6 +646,9 @@ class VFSWatchAsyncIterable {
+         onAbort();
+       } else {
+         addAbortAlgorithm(signal, onAbort);
++        this.#watcher.once('close', () => {
++          removeAbortAlgorithm(signal, onAbort);
++        });
+       }
+     }
+   }
+diff --git a/test/parallel/test-vfs-promises-watch-signal-gc.js b/test/parallel/test-vfs-promises-watch-signal-gc.js
+new file mode 100644
+index 000000000000..e3b001b85187
+--- /dev/null
++++ b/test/parallel/test-vfs-promises-watch-signal-gc.js
+@@ -0,0 +1,26 @@
++// Flags: --expose-gc --disable-warning=ExperimentalWarning
++'use strict';
++
++// A closed watcher should not keep listening to its signal.
++
++const common = require('../common');
++const { onGC } = require('../common/gc');
++const vfs = require('node:vfs');
++
++const { signal } = new AbortController();
++const myVfs = vfs.create();
++myVfs.writeFileSync('/file.txt', 'a');
++
++(async () => {
++  let watcher = myVfs.promises.watch('/file.txt', { signal });
++  onGC(watcher, { ongc: common.mustCall() });
++  await watcher.return();
++  watcher = null;
++
++  // Keep the signal alive until the watcher is gone.
++  for (let i = 0; i < 5; i++) {
++    globalThis.gc();
++    await new Promise(setImmediate);
++  }
++  signal.throwIfAborted();
++})().then(common.mustCall());
