@@ -26,10 +26,10 @@ for (const [options, error] of [
 
 // The agent throws after it has assigned the socket, because the socket has no
 // setTimeout() method.
-{
+for (const keepAlive of [false, true]) {
   const socket = new Duplex({ read() {}, write() {} });
   socket.on('close', common.mustCall());
-  const agent = createAgent(() => socket);
+  const agent = Object.assign(new http.Agent({ keepAlive }), { createConnection: () => socket });
   assert.throws(() => http.request({ agent, timeout: 1000, signal }), { name: 'TypeError' });
 }
 
@@ -45,6 +45,12 @@ assert.throws(() => http.request({
 setImmediate(common.mustCall(() => {
   assert.strictEqual(queryObjects(http.ClientRequest, { format: 'count' }), 0);
   assert.strictEqual(signal.aborted, false);
+
+  // Without a signal, nobody would handle the error of a destroyed request.
+  const socket = new Duplex({ read() {}, write() {} });
+  socket.on('close', common.mustNotCall());
+  const options = { agent: createAgent(() => socket), timeout: 1000 };
+  assert.throws(() => http.request(options), { name: 'TypeError' });
 
   // The signal is aborted before or while the request is created.
   for (const abortEarly of [true, false]) {
