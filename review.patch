@@ -13,7 +13,7 @@ index e488e18db9a7..61e359a69b1f 100644
  
    // If still constructing then defer calling _destroy.
 diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
-index 8fe29e940571..75acf0f8ca8e 100644
+index 8fe29e940571..aa9941e18275 100644
 --- a/lib/internal/streams/readable.js
 +++ b/lib/internal/streams/readable.js
 @@ -22,7 +22,11 @@
@@ -378,7 +378,7 @@ index 8fe29e940571..75acf0f8ca8e 100644
      return this;
    }
  
-@@ -1224,11 +1377,24 @@ Readable.prototype.unpipe = function(dest) {
+@@ -1224,11 +1377,27 @@ Readable.prototype.unpipe = function(dest) {
    if (state.pipes.length === 0)
      this.pause();
  
@@ -393,18 +393,21 @@ index 8fe29e940571..75acf0f8ca8e 100644
 +  dest.emit('unpipe', src, unpipeInfo);
 +
 +  // The cleanup does not run when the 'unpipe' listener was removed, for example
-+  // with `dest.removeAllListeners()`. The source must not keep `dest` then.
++  // with `dest.removeAllListeners()`. The source must not keep `dest` then. The
++  // reference is not updated anymore, so it has to be strong.
 +  if (!unpipeInfo.hasUnpiped && state.openPipes) {
 +    const index = ArrayPrototypeFindIndex(state.openPipes, (pipe) => pipe.dest === dest);
-+    if (index !== -1)
-+      ArrayPrototypeSplice(state.openPipes, index, 1);
++    if (index !== -1) {
++      const pipe = ArrayPrototypeSplice(state.openPipes, index, 1)[0];
++      pipe.listeners.strengthen(pipe);
++    }
 +  }
 +}
 +
  // Set up data events if they are asked for
  // Ensure readable listeners eventually get something.
  Readable.prototype.on = function(ev, fn) {
-@@ -2163,6 +2329,8 @@ function endReadableNT(state, stream) {
+@@ -2163,6 +2332,8 @@ function endReadableNT(state, stream) {
    // Check that we didn't get one last unshift.
    if ((state[kState] & (kErrored | kCloseEmitted | kEndEmitted)) === 0 && state.length === 0) {
      state[kState] |= kEndEmitted;
@@ -446,10 +449,10 @@ index 000000000000..d29df735ad0d
 +buildSnapshot(fixtures.path('snapshot', 'stream-pipe-destroyed.js'));
 diff --git a/test/parallel/test-stream-pipe-source-destroyed.js b/test/parallel/test-stream-pipe-source-destroyed.js
 new file mode 100644
-index 000000000000..b0e21f0af021
+index 000000000000..f680b3b6a256
 --- /dev/null
 +++ b/test/parallel/test-stream-pipe-source-destroyed.js
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,438 @@
 +'use strict';
 +
 +const common = require('../common');
@@ -633,6 +636,32 @@ index 000000000000..b0e21f0af021
 +      dest.on('data', (chunk) => { data += chunk; });
 +      dest.on('end', common.mustCall(() => assert.strictEqual(data, 'abca')));
 +      src.push(null);
++    }));
++  }));
++}
++
++// A destination that drains while the source is closed is not waited for anymore.
++{
++  const src = new Readable({ read() {} });
++  const first = new PassThrough({ highWaterMark: 1 });
++  const second = new PassThrough({ highWaterMark: 1 });
++  src.pipe(first);
++  src.pipe(second);
++  src.push('abc');
++  setImmediate(common.mustCall(() => {
++    src.destroy();
++    src.once('close', common.mustCall(() => {
++      first.resume();
++      first.once('drain', common.mustCall(() => {
++        src._undestroy();
++        src.push('d');
++        let data = '';
++        second.on('data', (chunk) => { data += chunk; });
++        second.on('end', common.mustCall(() => {
++          assert.strictEqual(data, 'abcd');
++        }));
++        src.push(null);
++      }));
 +    }));
 +  }));
 +}
@@ -862,12 +891,56 @@ index 000000000000..b0e21f0af021
 +    }));
 +  }));
 +}
+diff --git a/test/parallel/test-stream-pipe-source-gc-mock.js b/test/parallel/test-stream-pipe-source-gc-mock.js
+new file mode 100644
+index 000000000000..821edb0905c1
+--- /dev/null
++++ b/test/parallel/test-stream-pipe-source-gc-mock.js
+@@ -0,0 +1,38 @@
++// Flags: --expose-gc
++'use strict';
++
++// `pipe()` also works with an object that has no `removeListener()`. Removing the
++// listeners after the source was collected must not cause an uncaught error. This
++// is not a node:test test, because that does not fail for errors after its end.
++
++const common = require('../common');
++const { onGC } = require('../common/gc');
++const { Readable } = require('stream');
++const { setImmediate: tick } = require('timers/promises');
++
++const listeners = [];
++const dest = {
++  on(name, listener) { listeners.push(listener); },
++  once(name, listener) { listeners.push(listener); },
++  emit() {},
++  write() { return true; },
++  end() {},
++};
++
++let collected = false;
++(() => {
++  const src = new Readable({ read() {} });
++  src.pipe(dest);
++  src.destroy();
++  onGC(src, { ongc: common.mustCall(() => { collected = true; }) });
++})();
++
++(async () => {
++  for (let i = 0; i < 100 && !collected; i++) {
++    await tick();
++    globalThis.gc();
++  }
++  // The listeners are removed in a different task.
++  for (let i = 0; i < 10; i++)
++    await tick();
++})().then(common.mustCall());
 diff --git a/test/parallel/test-stream-pipe-source-gc.js b/test/parallel/test-stream-pipe-source-gc.js
 new file mode 100644
-index 000000000000..7007ffacacaf
+index 000000000000..b3dbf4c69be0
 --- /dev/null
 +++ b/test/parallel/test-stream-pipe-source-gc.js
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,268 @@
 +// Flags: --expose-gc
 +'use strict';
 +
@@ -1127,23 +1200,6 @@ index 000000000000..7007ffacacaf
 +    await tick();
 +  }
 +  assert.strictEqual(dest.listenerCount('unpipe'), before);
-+});
-+
-+test('collects a source of a destination without removeListener()', async () => {
-+  const dest = {
-+    on() {},
-+    once() {},
-+    emit() {},
-+    write() { return true; },
-+    end() {},
-+  };
-+  const ref = new WeakRef(cases.destroyed(dest));
-+  await gcUntil('source', () => ref.deref() === undefined);
-+  // An error in the cleanup would be uncaught.
-+  for (let i = 0; i < 10; i++) {
-+    await tick();
-+    globalThis.gc();
-+  }
 +});
 +
 +test('removes the listeners of many sources', async () => {

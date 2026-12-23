@@ -1,1 +1,1 @@
-parallel/test-stream-pipe-source-destroyed parallel/test-stream-pipe-source-gc parallel/test-snapshot-stream-pipe parallel/test-bootstrap-modules
+parallel/test-stream-pipe* parallel/test-snapshot-stream-pipe parallel/test-bootstrap-modules
