@@ -1,0 +1,105 @@
+diff --git a/lib/net.js b/lib/net.js
+index 6c9454d58f62..cc7ce47573cb 100644
+--- a/lib/net.js
++++ b/lib/net.js
+@@ -790,10 +790,6 @@ function Socket(options) {
+     }
+   }
+ 
+-  if (options.signal) {
+-    addClientAbortSignalOption(this, options);
+-  }
+-
+   // Reserve properties
+   this.server = null;
+   this._server = null;
+@@ -1630,7 +1626,7 @@ function internalConnectMultiple(context) {
+   clearTimeout(context[kTimeout]);
+   context[kTimeout] = null;
+   const self = context.socket;
+-  if (context.done || !self.connecting || self._aborted) return;
++  if (context.done || !self.connecting) return;
+ 
+   const current = context.current++;
+   const { localPort, port, flags } = context;
+@@ -2243,25 +2239,6 @@ function afterConnect(status, handle, req, readable, writable) {
+   }
+ }
+ 
+-function addClientAbortSignalOption(self, options) {
+-  validateAbortSignal(options.signal, 'options.signal');
+-  const { signal } = options;
+-  let disposable;
+-
+-  function onAbort() {
+-    disposable?.[SymbolDispose]();
+-    self._aborted = true;
+-  }
+-
+-  if (isAborted(signal)) {
+-    process.nextTick(onAbort);
+-  } else {
+-    process.nextTick(() => {
+-      disposable = addAbortAlgorithmDisposable(signal, onAbort);
+-    });
+-  }
+-}
+-
+ function createConnectionError(req, status) {
+   let details;
+ 
+diff --git a/test/parallel/test-net-connect-signal-cleanup.js b/test/parallel/test-net-connect-signal-cleanup.js
+new file mode 100644
+index 000000000000..0097513d031b
+--- /dev/null
++++ b/test/parallel/test-net-connect-signal-cleanup.js
+@@ -0,0 +1,49 @@
++// Flags: --expose-internals
++'use strict';
++
++// A socket must not stay registered on its signal after it was closed.
++
++const common = require('../common');
++const assert = require('assert');
++const { once } = require('events');
++const { getAbortAlgorithmCount } = require('internal/abort_controller');
++const net = require('net');
++
++const { signal } = new AbortController();
++
++async function testClosed(socket) {
++  socket.resume();
++  await once(socket, 'close');
++  // The socket may have been closed before listeners are added in a tick.
++  await new Promise(setImmediate);
++  assert.strictEqual(getAbortAlgorithmCount(signal), 0);
++}
++
++const server = net.createServer((socket) => socket.end());
++server.listen(0, common.localhostIPv4, common.mustCall(async () => {
++  const options = { host: common.localhostIPv4, port: server.address().port, signal };
++
++  await testClosed(net.connect(options));
++
++  const connected = net.connect(options);
++  await once(connected, 'connect');
++  assert.notStrictEqual(getAbortAlgorithmCount(signal), 0);
++  await testClosed(connected.destroy());
++
++  await testClosed(net.connect(options).destroy());
++
++  const failed = net.connect({ ...options, port: 1 });
++  failed.on('error', common.mustCall());
++  await assert.rejects(testClosed(failed), { syscall: 'connect' });
++  await new Promise(setImmediate);
++  assert.strictEqual(getAbortAlgorithmCount(signal), 0);
++
++  // The signal still works while the socket is open.
++  const controller = new AbortController();
++  const aborted = net.connect({ ...options, signal: controller.signal });
++  controller.abort();
++  await assert.rejects(once(aborted, 'close'), { name: 'AbortError' });
++  assert.strictEqual(aborted.destroyed, true);
++
++  server.close();
++}));

@@ -1,0 +1,140 @@
+diff --git a/lib/readline.js b/lib/readline.js
+index f61cec8c869a..b1eb083f070e 100644
+--- a/lib/readline.js
++++ b/lib/readline.js
+@@ -44,6 +44,9 @@ const promises = require('readline/promises');
+ 
+ const {
+   AbortError,
++  codes: {
++    ERR_USE_AFTER_CLOSE,
++  },
+ } = require('internal/errors');
+ const {
+   inspect,
+@@ -145,6 +148,9 @@ Interface.prototype.question = function question(query, options, cb) {
+     if (isAborted(options.signal)) {
+       return;
+     }
++    if (this.closed) {
++      throw new ERR_USE_AFTER_CLOSE('readline');
++    }
+ 
+     const onAbort = () => {
+       this[kQuestionCancel]();
+@@ -152,11 +158,17 @@ Interface.prototype.question = function question(query, options, cb) {
+     addAbortAlgorithmDisposable ??=
+       require('internal/events/abort_listener').addAbortAlgorithmDisposable;
+     const disposable = addAbortAlgorithmDisposable(options.signal, onAbort);
++    // There is nothing left to cancel after the interface has been closed.
++    const dispose = () => {
++      this.removeListener('close', dispose);
++      disposable[SymbolDispose]();
++    };
++    this.once('close', dispose);
+     const originalCb = cb;
+     cb = typeof cb === 'function' ? (answer) => {
+-      disposable[SymbolDispose]();
++      dispose();
+       return originalCb(answer);
+-    } : disposable[SymbolDispose];
++    } : dispose;
+   }
+ 
+   if (typeof cb === 'function') {
+@@ -178,6 +190,9 @@ Interface.prototype.question[promisify.custom] = function question(query, option
+ 
+     if (options.signal) {
+       validateAbortSignal(options.signal, 'options.signal');
++      if (this.closed) {
++        throw new ERR_USE_AFTER_CLOSE('readline');
++      }
+       const onAbort = () => {
+         reject(new AbortError(undefined, { cause: getAbortReason(options.signal) }));
+       };
+diff --git a/lib/readline/promises.js b/lib/readline/promises.js
+index a8ec9b138502..e2b899baa284 100644
+--- a/lib/readline/promises.js
++++ b/lib/readline/promises.js
+@@ -18,6 +18,9 @@ const {
+ 
+ const {
+   AbortError,
++  codes: {
++    ERR_USE_AFTER_CLOSE,
++  },
+ } = require('internal/errors');
+ const { validateAbortSignal } = require('internal/validators');
+ 
+@@ -39,6 +42,9 @@ class Interface extends _Interface {
+           return reject(
+             new AbortError(undefined, { cause: getAbortReason(options.signal) }));
+         }
++        if (this.closed) {
++          throw new ERR_USE_AFTER_CLOSE('readline');
++        }
+ 
+         const onAbort = () => {
+           this[kQuestionCancel]();
+diff --git a/test/parallel/test-readline-question-signal-cleanup.js b/test/parallel/test-readline-question-signal-cleanup.js
+new file mode 100644
+index 000000000000..24f63cd15a0c
+--- /dev/null
++++ b/test/parallel/test-readline-question-signal-cleanup.js
+@@ -0,0 +1,56 @@
++// Flags: --expose-internals
++'use strict';
++
++// A question must not stay registered on the signal after the interface was
++// closed.
++
++const common = require('../common');
++const assert = require('assert');
++const { getAbortAlgorithmCount } = require('internal/abort_controller');
++const readline = require('readline');
++const { PassThrough } = require('stream');
++const { promisify } = require('util');
++
++const { signal } = new AbortController();
++const count = () => getAbortAlgorithmCount(signal);
++const create = (module) => module.createInterface({
++  input: new PassThrough(),
++  output: new PassThrough(),
++});
++
++// Closed before the answer.
++{
++  const rl = create(readline);
++  rl.question('a', { signal }, common.mustNotCall());
++  rl.question('b', { signal }, common.mustNotCall());
++  assert.strictEqual(count(), 2);
++  rl.close();
++  assert.strictEqual(count(), 0);
++}
++
++// Answered.
++{
++  const rl = create(readline);
++  const listeners = rl.listenerCount('close');
++  rl.question('a', { signal }, common.mustCall((answer) => {
++    assert.strictEqual(answer, 'yes');
++  }));
++  rl.write('yes\n');
++  assert.strictEqual(count(), 0);
++  assert.strictEqual(rl.listenerCount('close'), listeners);
++  rl.close();
++}
++
++// Asked after close.
++(async () => {
++  const rl = create(readline);
++  rl.close();
++  const error = { code: 'ERR_USE_AFTER_CLOSE' };
++  assert.throws(() => rl.question('a', { signal }, common.mustNotCall()), error);
++  await assert.rejects(promisify(rl.question).call(rl, 'a', { signal }), error);
++
++  const promises = create(readline.promises);
++  promises.close();
++  await assert.rejects(promises.question('a', { signal }), error);
++  assert.strictEqual(count(), 0);
++})().then(common.mustCall());

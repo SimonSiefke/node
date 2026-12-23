@@ -1,14 +1,16 @@
-name: Leak fix builds 7
+name: Leak fix builds 8
 
 # Builds Node.js once and then relinks it with each patch in leak-patches on
 # its own, so that every fix can be measured separately. Only for this fork.
 
 on:
   push:
-    branches: [ci/leak-fix-builds-7]
+    branches: [ci/leak-fix-builds-8]
 
 env:
-  FIXES: tls-context http-agent-queue http-agent-names file-handle-web http2-stat-check
+  FIXES: >-
+    stream-iter-share http2-connecting http2-unsent-stream stream-finished net-signal
+    spawn-signal event-target-signal readline-question abort-signal-transfer
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'
   CC: sccache clang-19
@@ -65,7 +67,7 @@ jobs:
           cd "$RUNNER_TEMP/binaries" && sha256sum node-* *.patch | tee SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: leak-fix-binaries-9
+          name: leak-fix-binaries-10
           path: ${{ runner.temp }}/binaries
 
   test:
@@ -76,11 +78,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { binary: tls-context, tests: "parallel/test-tls-* parallel/test-https-*" }
-          - { binary: http-agent-queue, tests: "parallel/test-http-* parallel/test-https-* sequential/test-http* client-proxy" }
-          - { binary: http-agent-names, tests: "parallel/test-http-* parallel/test-https-* sequential/test-http* client-proxy" }
-          - { binary: file-handle-web, tests: "parallel/test-fs-* parallel/test-filehandle-*" }
-          - { binary: http2-stat-check, tests: "parallel/test-http2-*" }
+          - { binary: stream-iter-share, tests: "parallel/test-stream-*" }
+          - { binary: http2-connecting, tests: "parallel/test-http2-*" }
+          - { binary: http2-unsent-stream, tests: "parallel/test-http2-*" }
+          - { binary: stream-finished, tests: "parallel/test-stream-* parallel/test-webstream* parallel/test-whatwg-* parallel/test-http-*" }
+          - { binary: net-signal, tests: "parallel/test-net-* parallel/test-tls-* parallel/test-http-* sequential/test-net*" }
+          - { binary: spawn-signal, tests: "parallel/test-child-process-* sequential/test-child*" }
+          - { binary: event-target-signal, tests: "parallel/test-event* parallel/test-abort* parallel/test-whatwg-* wpt/test-events" }
+          - { binary: readline-question, tests: "parallel/test-readline-* parallel/test-repl-*" }
+          - { binary: abort-signal-transfer, tests: "parallel/test-abort* parallel/test-worker-* parallel/test-event* parallel/test-structured*" }
           - { binary: all, tests: "parallel", run: "--run=0,4" }
           - { binary: all, tests: "parallel", run: "--run=1,4" }
           - { binary: all, tests: "parallel", run: "--run=2,4" }
@@ -97,7 +103,7 @@ jobs:
           allow-prereleases: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: leak-fix-binaries-9
+          name: leak-fix-binaries-10
           path: ${{ runner.temp }}/binaries
       - name: Prepare
         env:

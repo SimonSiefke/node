@@ -1,0 +1,222 @@
+diff --git a/lib/internal/streams/end-of-stream.js b/lib/internal/streams/end-of-stream.js
+index d22e20ed1ff9..6fa5a677415c 100644
+--- a/lib/internal/streams/end-of-stream.js
++++ b/lib/internal/streams/end-of-stream.js
+@@ -7,6 +7,7 @@ const {
+   Promise,
+   PromisePrototypeThen,
+   ReflectApply,
++  SafeSet,
+   Symbol,
+   SymbolDispose,
+ } = primordials;
+@@ -353,6 +354,11 @@ function eos(stream, options, callback) {
+       disposable[SymbolDispose]();
+       ReflectApply(originalCallback, stream, args);
+     });
++    const removeListeners = cleanup;
++    cleanup = () => {
++      disposable[SymbolDispose]();
++      removeListeners();
++    };
+   }
+ 
+   return cleanup;
+@@ -367,37 +373,69 @@ function eosWeb(stream, options, callback) {
+     callback = once(callback);
+   }
+ 
+-  let hasAborted = false;
+-  let abort = nop;
++  const onclosed = (...args) => {
++    process.nextTick(() => ReflectApply(callback, stream, args));
++  };
++
++  let disposable;
++  const cleanup = () => {
++    callback = nop;
++    disposable?.[SymbolDispose]();
++    removeClosedListener(stream, onclosed);
++  };
++
+   if (options.signal) {
+-    abort = () => {
+-      hasAborted = true;
+-      callback.call(stream, new AbortError(undefined, { cause: getAbortReason(options.signal) }));
++    const abort = () => {
++      // Keep it because cleanup removes it.
++      const endCallback = callback;
++      cleanup();
++      endCallback.call(stream, new AbortError(undefined, { cause: getAbortReason(options.signal) }));
+     };
+     if (isAborted(options.signal)) {
+       process.nextTick(abort);
+-    } else {
+-      addAbortAlgorithmDisposable ??=
+-      require('internal/events/abort_listener').addAbortAlgorithmDisposable;
+-      const disposable = addAbortAlgorithmDisposable(options.signal, abort);
+-      const originalCallback = callback;
+-      callback = once((...args) => {
+-        disposable[SymbolDispose]();
+-        ReflectApply(originalCallback, stream, args);
+-      });
++      return cleanup;
+     }
++    addAbortAlgorithmDisposable ??=
++      require('internal/events/abort_listener').addAbortAlgorithmDisposable;
++    disposable = addAbortAlgorithmDisposable(options.signal, abort);
++    const originalCallback = callback;
++    callback = once((...args) => {
++      disposable[SymbolDispose]();
++      ReflectApply(originalCallback, stream, args);
++    });
+   }
+-  const resolverFn = (...args) => {
+-    if (!hasAborted) {
+-      process.nextTick(() => ReflectApply(callback, stream, args));
++
++  addClosedListener(stream, onclosed);
++  return cleanup;
++}
++
++// Reactions can not be removed from a promise. For this reason, only one is
++// added to the closed promise of a web stream, and it calls the listeners that
++// have not been removed in the meantime.
++function addClosedListener(stream, listener) {
++  const closed = stream[kIsClosedPromise];
++  if (closed.listeners === undefined) {
++    const listeners = closed.listeners = new SafeSet();
++    const notify = (...args) => {
++      closed.listeners = undefined;
++      for (const listener of listeners) {
++        ReflectApply(listener, undefined, args);
++      }
++    };
++    // The listeners are bound to their own async context if they have one. Do
++    // not run the others in the context of the first one.
++    const frame = AsyncContextFrame.exchange(undefined);
++    try {
++      PromisePrototypeThen(closed.promise, notify, notify);
++    } finally {
++      AsyncContextFrame.set(frame);
+     }
+-  };
+-  PromisePrototypeThen(
+-    stream[kIsClosedPromise].promise,
+-    resolverFn,
+-    resolverFn,
+-  );
+-  return nop;
++  }
++  closed.listeners.add(listener);
++}
++
++function removeClosedListener(stream, listener) {
++  stream[kIsClosedPromise].listeners?.delete(listener);
+ }
+ 
+ function finished(stream, opts) {
+diff --git a/test/parallel/test-stream-finished-cleanup-signal.js b/test/parallel/test-stream-finished-cleanup-signal.js
+new file mode 100644
+index 000000000000..877f8082ce00
+--- /dev/null
++++ b/test/parallel/test-stream-finished-cleanup-signal.js
+@@ -0,0 +1,98 @@
++// Flags: --expose-gc
++'use strict';
++
++// The cleanup function of finished() must remove everything that was added to
++// the stream and to the signal, see lib/internal/streams/end-of-stream.js.
++
++const common = require('../common');
++const assert = require('assert');
++const { AsyncLocalStorage } = require('async_hooks');
++const { finished, PassThrough } = require('stream');
++const { finished: finishedPromise } = require('stream/promises');
++const { gcUntil, onGC } = require('../common/gc');
++
++const { signal } = new AbortController();
++const pending = () => new ReadableStream({ pull: () => new Promise(() => {}) });
++const pendingWritable = () => new WritableStream({ write: () => new Promise(() => {}) });
++
++async function testReleased(name, run) {
++  let count = 0;
++  const total = 20;
++  const ongc = () => { count++; };
++  for (let i = 0; i < total; i++) {
++    onGC(await run(), { ongc });
++  }
++  // A few objects can still be on the stack.
++  await gcUntil(name, () => count >= total - 2);
++}
++
++(async () => {
++  // The signal does not keep the stream.
++  await testReleased('node stream', () => {
++    const stream = new PassThrough();
++    finished(stream, { signal }, common.mustNotCall())();
++    return stream;
++  });
++  await testReleased('web stream', () => {
++    const stream = pending();
++    finished(stream, { signal }, common.mustNotCall())();
++    return stream;
++  });
++
++  // The stream does not keep the callback.
++  for (const stream of [new PassThrough(), pending(), pendingWritable()]) {
++    await testReleased('callback', () => {
++      const callback = () => {};
++      finished(stream, callback)();
++      return callback;
++    });
++    await testReleased('aborted', common.mustCallAtLeast(async () => {
++      const reason = {};
++      await assert.rejects(finishedPromise(stream, { signal: AbortSignal.abort(reason), cleanup: true }), {
++        name: 'AbortError',
++      });
++      const controller = new AbortController();
++      const promise = finishedPromise(stream, { signal: controller.signal, cleanup: true });
++      controller.abort(reason);
++      await assert.rejects(promise, { name: 'AbortError' });
++      return reason;
++    }));
++  }
++})().then(common.mustCall());
++
++// The callback is not called after cleanup.
++{
++  const controller = new AbortController();
++  for (const stream of [new PassThrough().resume(), new ReadableStream({ start(c) { c.close(); } })]) {
++    finished(stream, common.mustNotCall())();
++    finished(stream, { signal: controller.signal }, common.mustNotCall())();
++    finished(stream, { signal: AbortSignal.abort() }, common.mustNotCall())();
++    if (stream instanceof PassThrough) {
++      stream.end();
++    }
++  }
++  controller.abort();
++}
++
++// Other callbacks of the same web stream are still called, in their own
++// async context.
++{
++  const storage = new AsyncLocalStorage();
++  let controller;
++  const stream = new ReadableStream({ start(c) { controller = c; } });
++  const calls = [];
++  const add = (name) => finished(stream, common.mustSucceed(() => {
++    calls.push([name, storage.getStore()]);
++  }));
++  storage.run(1, () => add('a'));
++  finished(stream, common.mustNotCall())();
++  storage.run(2, () => add('b'));
++  add('c');
++  controller.close();
++  setImmediate(common.mustCall(() => {
++    assert.deepStrictEqual(calls, [['a', 1], ['b', 2], ['c', undefined]]);
++    // The stream is closed already.
++    add('d');
++    setImmediate(common.mustCall(() => assert.deepStrictEqual(calls[3], ['d', undefined])));
++  }));
++}

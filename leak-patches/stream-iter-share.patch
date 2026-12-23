@@ -1,0 +1,80 @@
+diff --git a/lib/internal/streams/iter/share.js b/lib/internal/streams/iter/share.js
+index f27ee7890ecc..0c9959ce32f6 100644
+--- a/lib/internal/streams/iter/share.js
++++ b/lib/internal/streams/iter/share.js
+@@ -6,7 +6,9 @@
+ // multiple consumers with explicit buffering.
+ 
+ const {
++  ArrayPrototypeIndexOf,
+   ArrayPrototypePush,
++  ArrayPrototypeSplice,
+   FunctionPrototypeCall,
+   ObjectSetPrototypeOf,
+   PromisePrototypeThen,
+@@ -241,6 +243,7 @@ class ShareImpl {
+       if (self.#deleteConsumer(state)) {
+         self.#tryTrimBuffer();
+       }
++      self.#removePullCallback(state);
+       self.#endReads(state);
+     }
+ 
+@@ -537,6 +540,14 @@ class ShareImpl {
+     return promise;
+   }
+ 
++  // A consumer that has stopped must not wait for the read of the source,
++  // which may never complete.
++  #removePullCallback(state) {
++    if (this.#pullCallbacks === null || state.afterPull === undefined) return;
++    const index = ArrayPrototypeIndexOf(this.#pullCallbacks, state.afterPull);
++    if (index !== -1) ArrayPrototypeSplice(this.#pullCallbacks, index, 1);
++  }
++
+   // Once the source has been read, with room in the buffer: settle the
+   // pending next() with the consumer's batch, or read the source again.
+   #createAfterPull(state) {
+diff --git a/test/parallel/test-stream-iter-share-detach-while-reading.js b/test/parallel/test-stream-iter-share-detach-while-reading.js
+new file mode 100644
+index 000000000000..18a732a9ae5c
+--- /dev/null
++++ b/test/parallel/test-stream-iter-share-detach-while-reading.js
+@@ -0,0 +1,37 @@
++// Flags: --experimental-stream-iter --expose-gc
++'use strict';
++
++// A consumer that stops while the source is read must be released, even if the
++// read never completes.
++
++const common = require('../common');
++const assert = require('assert');
++const { onGC, gcUntil } = require('../common/gc');
++const { share } = require('stream/iter');
++
++const count = 10;
++
++(async () => {
++  const shared = share({
++    [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }),
++  });
++  // Keeps the read of the source pending.
++  shared.pull()[Symbol.asyncIterator]().next();
++
++  let released = 0;
++  async function startAndAbort() {
++    const controller = new AbortController();
++    const transform = (chunks) => chunks;
++    onGC(transform, { ongc: () => released++ });
++    const iterator = shared.pull(transform, { signal: controller.signal })[Symbol.asyncIterator]();
++    const read = iterator.next();
++    await new Promise(setImmediate);
++    controller.abort();
++    await assert.rejects(read, { name: 'AbortError' });
++  }
++  for (let i = 0; i < count; i++) {
++    await startAndAbort();
++  }
++  assert.strictEqual(shared.consumerCount, 1);
++  await gcUntil('consumers are released', () => released >= count - 1);
++})().then(common.mustCall());

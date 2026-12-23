@@ -1,0 +1,47 @@
+diff --git a/lib/internal/event_target.js b/lib/internal/event_target.js
+index 3c53cb39897e..ec1a53c05b4f 100644
+--- a/lib/internal/event_target.js
++++ b/lib/internal/event_target.js
+@@ -856,9 +856,12 @@ class EventTarget {
+       const handler = addListener(this, type, listener, once, capture, passive,
+                                   isNodeStyleListener, weak,
+                                   resistStopPropagation);
++      // The signal of a duplicate has no effect. There would also be nothing
++      // that removes the abort algorithm along with the listener.
++      if (handler === undefined) return;
+       const abortHandle =
+         addRemovalOnAbort(signal, this, type, listener, capture);
+-      handler?.attachSignal(signal, abortHandle);
++      handler.attachSignal(signal, abortHandle);
+       return;
+     }
+     addListener(this, type, listener, once, capture, passive,
+diff --git a/test/parallel/test-eventtarget-signal-listener-cleanup.js b/test/parallel/test-eventtarget-signal-listener-cleanup.js
+index 85abd1a158f4..155fae45e69e 100644
+--- a/test/parallel/test-eventtarget-signal-listener-cleanup.js
++++ b/test/parallel/test-eventtarget-signal-listener-cleanup.js
+@@ -24,3 +24,24 @@ assert.strictEqual(abortListeners(), 1);
+ controller.abort();
+ assert.strictEqual(abortListeners(), 0);
+ et.dispatchEvent(new Event('foo'));
++
++// The signal of a duplicate listener has no effect.
++{
++  const target = new EventTarget();
++  const first = new AbortController();
++  const second = new AbortController();
++  const listener = common.mustCall(undefined, 2);
++  target.addEventListener('foo', listener, { signal: first.signal });
++  for (let i = 0; i < 5; i++) {
++    target.addEventListener('foo', listener, { signal: first.signal });
++    target.addEventListener('foo', listener, { signal: second.signal });
++  }
++  assert.strictEqual(getAbortAlgorithmCount(first.signal), 1);
++  assert.strictEqual(getAbortAlgorithmCount(second.signal), 0);
++
++  target.dispatchEvent(new Event('foo'));
++  second.abort();
++  target.dispatchEvent(new Event('foo'));
++  first.abort();
++  target.dispatchEvent(new Event('foo'));
++}

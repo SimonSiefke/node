@@ -1,0 +1,54 @@
+diff --git a/lib/child_process.js b/lib/child_process.js
+index 4ccbc87d91f7..efd2c81451a4 100644
+--- a/lib/child_process.js
++++ b/lib/child_process.js
+@@ -959,6 +959,8 @@ function spawn(file, args, options) {
+       require('internal/events/abort_listener').addAbortAlgorithmDisposable;
+       const disposable = addAbortAlgorithmDisposable(signal, onAbortListener);
+       child.once('exit', disposable[SymbolDispose]);
++      // 'exit' is not emitted if the process could not be spawned.
++      child.once('close', disposable[SymbolDispose]);
+     }
+ 
+     function onAbortListener() {
+diff --git a/test/parallel/test-child-process-spawn-error-signal-cleanup.js b/test/parallel/test-child-process-spawn-error-signal-cleanup.js
+new file mode 100644
+index 000000000000..b8334dcfd69f
+--- /dev/null
++++ b/test/parallel/test-child-process-spawn-error-signal-cleanup.js
+@@ -0,0 +1,35 @@
++// Flags: --expose-internals
++'use strict';
++
++// A process that could not be spawned must not stay registered on the signal.
++
++const common = require('../common');
++const assert = require('assert');
++const { execFile, fork, spawn } = require('child_process');
++const { getAbortAlgorithmCount } = require('internal/abort_controller');
++
++const { signal } = new AbortController();
++
++const children = [
++  spawn('does-not-exist', { signal }),
++  spawn(process.execPath, ['-v'], { signal, cwd: 'does-not-exist' }),
++  spawn('does-not-exist', { signal, stdio: 'ignore' }),
++  fork('does-not-exist', { signal, execPath: 'does-not-exist' }),
++  execFile('does-not-exist', { signal }, common.mustCall((err) => {
++    assert.strictEqual(err.code, 'ENOENT');
++  })),
++];
++
++let pending = children.length;
++children.forEach((child) => {
++  child.on('error', common.mustCall((err) => {
++    assert.strictEqual(err.code, 'ENOENT');
++  }));
++  child.on('exit', common.mustNotCall());
++  child.on('close', common.mustCall(() => {
++    if (--pending === 0) {
++      assert.strictEqual(getAbortAlgorithmCount(signal), 0);
++    }
++  }));
++});
++assert.strictEqual(getAbortAlgorithmCount(signal), children.length);
