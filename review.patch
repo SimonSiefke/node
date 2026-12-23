@@ -1,247 +1,60 @@
-diff --git a/lib/readline.js b/lib/readline.js
-index f61cec8c869a..5866658466a3 100644
---- a/lib/readline.js
-+++ b/lib/readline.js
-@@ -44,6 +44,9 @@ const promises = require('readline/promises');
- 
- const {
-   AbortError,
-+  codes: {
-+    ERR_USE_AFTER_CLOSE,
-+  },
- } = require('internal/errors');
- const {
-   inspect,
-@@ -146,17 +149,37 @@ Interface.prototype.question = function question(query, options, cb) {
-       return;
-     }
- 
-+    if (this.closed) {
-+      throw new ERR_USE_AFTER_CLOSE('readline');
-+    }
-+
-     const onAbort = () => {
-+      this.removeListener('close', onClose);
-       this[kQuestionCancel]();
-     };
-     addAbortAlgorithmDisposable ??=
-       require('internal/events/abort_listener').addAbortAlgorithmDisposable;
-     const disposable = addAbortAlgorithmDisposable(options.signal, onAbort);
-+    const cleanup = () => {
-+      this.removeListener('close', onClose);
-+      disposable[SymbolDispose]();
+diff --git a/lib/repl.js b/lib/repl.js
+index 712f0602a804..5b533cbd72a5 100644
+--- a/lib/repl.js
++++ b/lib/repl.js
+@@ -313,8 +313,13 @@ class REPLServer extends Interface {
+     this[kDrainOnClose] = false;
+     // Readline calls close() for both explicit programmatic closure and input
+     // EOF. Only EOF should wait for queued evaluations to drain.
+-    this.input.prependListener('end', () => {
++    const onInputEnd = () => {
+       this[kDrainOnClose] = true;
 +    };
-+    // Lines that were already read can still arrive after 'close', and an abort
-+    // that closes the interface must cancel the question as well.
-+    const onClose = () => process.nextTick(cleanup);
-+    this.once('close', onClose);
-     const originalCb = cb;
-     cb = typeof cb === 'function' ? (answer) => {
--      disposable[SymbolDispose]();
-+      cleanup();
-       return originalCb(answer);
--    } : disposable[SymbolDispose];
-+    } : cleanup;
-+
-+    this[kQuestion](query, cb);
-+    if (this[kQuestionCallback] !== cb) {
-+      // The question was ignored because another one is pending.
-+      cleanup();
-+    }
-+    return;
-   }
- 
-   if (typeof cb === 'function') {
-@@ -178,6 +201,9 @@ Interface.prototype.question[promisify.custom] = function question(query, option
- 
-     if (options.signal) {
-       validateAbortSignal(options.signal, 'options.signal');
-+      if (this.closed) {
-+        throw new ERR_USE_AFTER_CLOSE('readline');
-+      }
-       const onAbort = () => {
-         reject(new AbortError(undefined, { cause: getAbortReason(options.signal) }));
-       };
-diff --git a/lib/readline/promises.js b/lib/readline/promises.js
-index a8ec9b138502..d32b5b90ac21 100644
---- a/lib/readline/promises.js
-+++ b/lib/readline/promises.js
-@@ -18,6 +18,9 @@ const {
- 
- const {
-   AbortError,
-+  codes: {
-+    ERR_USE_AFTER_CLOSE,
-+  },
- } = require('internal/errors');
- const { validateAbortSignal } = require('internal/validators');
- 
-@@ -32,6 +35,7 @@ class Interface extends _Interface {
-   question(query, options = kEmptyObject) {
-     return new Promise((resolve, reject) => {
-       let cb = resolve;
-+      let questionReject = reject;
- 
-       if (options?.signal) {
-         validateAbortSignal(options.signal, 'options.signal');
-@@ -40,6 +44,10 @@ class Interface extends _Interface {
-             new AbortError(undefined, { cause: getAbortReason(options.signal) }));
-         }
- 
-+        if (this.closed) {
-+          throw new ERR_USE_AFTER_CLOSE('readline');
-+        }
-+
-         const onAbort = () => {
-           this[kQuestionCancel]();
-           reject(new AbortError(undefined, { cause: getAbortReason(options.signal) }));
-@@ -52,9 +60,13 @@ class Interface extends _Interface {
-           disposable[SymbolDispose]();
-           resolve(answer);
-         };
-+        questionReject = (err) => {
-+          disposable[SymbolDispose]();
-+          reject(err);
-+        };
-       }
- 
--      this[kQuestionReject] = reject;
-+      this[kQuestionReject] = questionReject;
- 
-       this[kQuestion](query, cb);
++    const { input: inputStream } = this;
++    inputStream.prependListener('end', onInputEnd);
++    this.once('close', () => {
++      inputStream.removeListener('end', onInputEnd);
      });
-diff --git a/test/parallel/test-readline-question-signal-cleanup.js b/test/parallel/test-readline-question-signal-cleanup.js
+ 
+     if (this.breakEvalOnSigint && eval_) {
+diff --git a/test/parallel/test-repl-input-listeners-cleanup.js b/test/parallel/test-repl-input-listeners-cleanup.js
 new file mode 100644
-index 000000000000..7097babcc473
+index 000000000000..3ccea04af095
 --- /dev/null
-+++ b/test/parallel/test-readline-question-signal-cleanup.js
-@@ -0,0 +1,129 @@
-+// Flags: --expose-internals
++++ b/test/parallel/test-repl-input-listeners-cleanup.js
+@@ -0,0 +1,35 @@
 +'use strict';
 +
 +const common = require('../common');
 +const assert = require('assert');
-+const readline = require('readline');
-+const readlinePromises = require('readline/promises');
++const repl = require('repl');
 +const { PassThrough } = require('stream');
-+const { promisify } = require('util');
-+const { getAbortAlgorithmCount } = require('internal/abort_controller');
 +
-+// A question that can't be answered anymore must not stay registered on the
-+// signal.
++common.skipIfInspectorDisabled();
 +
-+function createInterface({ createInterface }, options) {
-+  const input = new PassThrough();
-+  const output = new PassThrough().setEncoding('utf8');
-+  return { input, output, rl: createInterface({ input, output, ...options }) };
-+}
-+
-+// Closing the interface while the question is pending.
++// A closed REPL must not leave its 'end' listeners on the input stream.
 +for (const terminal of [true, false]) {
-+  const { signal } = new AbortController();
-+  const { rl } = createInterface(readline, { terminal });
-+  rl.question('hello?', { signal }, common.mustNotCall());
-+  assert.strictEqual(getAbortAlgorithmCount(signal), 1);
-+  rl.close();
-+  process.nextTick(common.mustCall(() => {
-+    assert.strictEqual(getAbortAlgorithmCount(signal), 0);
-+    assert.strictEqual(rl.listenerCount('close'), 0);
++  const input = new PassThrough();
++  const output = new PassThrough().resume();
++  const endListeners = input.listenerCount('end');
++  const server = repl.start({ input, output, terminal });
++  assert.ok(input.listenerCount('end') > endListeners);
++  server.on('exit', common.mustCall(() => {
++    assert.strictEqual(input.listenerCount('end'), endListeners);
 +  }));
++  server.close();
 +}
 +
-+// Answering or aborting the question does not leave a listener on the interface.
-+{
-+  const ac = new AbortController();
-+  const { signal } = ac;
-+  const { rl } = createInterface(readline);
-+  const closeListeners = rl.listenerCount('close');
-+
-+  rl.question('hello?', { signal }, common.mustCall());
-+  rl.write('hi\n');
-+  assert.strictEqual(getAbortAlgorithmCount(signal), 0);
-+  assert.strictEqual(rl.listenerCount('close'), closeListeners);
-+
-+  rl.question('hello?', { signal }, common.mustNotCall());
-+  ac.abort();
-+  assert.strictEqual(getAbortAlgorithmCount(signal), 0);
-+  assert.strictEqual(rl.listenerCount('close'), closeListeners);
-+  rl.close();
-+}
-+
-+// A question is ignored while another one is pending.
-+{
-+  const { signal } = new AbortController();
-+  const { rl } = createInterface(readline);
-+  const closeListeners = rl.listenerCount('close');
-+  rl.question('hello?', common.mustCall());
-+  rl.question('ignored?', { signal }, common.mustNotCall());
-+  assert.strictEqual(getAbortAlgorithmCount(signal), 0);
-+  assert.strictEqual(rl.listenerCount('close'), closeListeners);
-+  rl.write('hi\n');
-+  rl.close();
-+}
-+
-+// A question can't be asked after the interface is closed.
-+{
-+  const { signal } = new AbortController();
-+  const expected = { code: 'ERR_USE_AFTER_CLOSE' };
-+  const { rl } = createInterface(readline);
-+  rl.close();
-+  assert.throws(() => rl.question('hello?', { signal }, common.mustNotCall()), expected);
-+  assert.rejects(promisify(rl.question).call(rl, 'hello?', { signal }), expected)
-+    .then(common.mustCall());
-+
-+  const { rl: rlPromises } = createInterface(readlinePromises);
-+  rlPromises.close();
-+  assert.rejects(rlPromises.question('hello?', { signal }), expected)
-+    .then(common.mustCall());
-+
-+  assert.strictEqual(getAbortAlgorithmCount(signal), 0);
-+  assert.strictEqual(rl.listenerCount('close'), 0);
-+}
-+
-+// An abort that also closes the interface still cancels the question.
-+{
-+  const ac = new AbortController();
-+  const { signal } = ac;
-+  const { rl, output } = createInterface(readline, { signal });
-+  rl.question('hello?', { signal }, common.mustNotCall());
-+  ac.abort();
-+  assert.strictEqual(output.read(), 'hello?\r\n');
-+}
-+
-+// A line that arrives after such an abort is not an answer.
-+{
-+  const ac = new AbortController();
-+  const { signal } = ac;
-+  const { rl } = createInterface(readline, { signal });
-+  rl.question('first?', common.mustCall(() => {
-+    rl.question('second?', { signal }, common.mustNotCall());
-+    ac.abort();
++// The listener is also removed when the input property was changed.
++for (const newInput of [new PassThrough(), null]) {
++  const input = new PassThrough();
++  const output = new PassThrough().resume();
++  const endListeners = input.listenerCount('end');
++  const server = repl.start({ input, output, terminal: false });
++  server.on('exit', common.mustCall(() => {
++    assert.strictEqual(input.listenerCount('end'), endListeners);
 +  }));
-+  rl.on('line', common.mustCall((line) => assert.strictEqual(line, 'b')));
-+  rl.write('a\nb\n');
-+}
-+
-+// Ctrl+C and Ctrl+D reject the promise.
-+for (const key of ['\x03', '\x04']) {
-+  const { signal } = new AbortController();
-+  const { input, rl } = createInterface(readlinePromises, { terminal: true });
-+  assert.rejects(rl.question('hello?', { signal }), { name: 'AbortError' })
-+    .then(common.mustCall(() => {
-+      assert.strictEqual(getAbortAlgorithmCount(signal), 0);
-+    }));
-+  assert.strictEqual(getAbortAlgorithmCount(signal), 1);
-+  input.write(key);
-+}
-+
-+// A pending promise is still rejected when the signal is aborted after close.
-+{
-+  const ac = new AbortController();
-+  const { rl } = createInterface(readlinePromises);
-+  assert.rejects(rl.question('hello?', { signal: ac.signal }), {
-+    name: 'AbortError',
-+  }).then(common.mustCall());
-+  rl.close();
-+  ac.abort();
++  server.pause();
++  server.input = newInput;
++  server.close();
 +}
