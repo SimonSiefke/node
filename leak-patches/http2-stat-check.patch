@@ -1,0 +1,85 @@
+diff --git a/lib/internal/http2/core.js b/lib/internal/http2/core.js
+index e2c9162e282e..b960ceb9eb76 100644
+--- a/lib/internal/http2/core.js
++++ b/lib/internal/http2/core.js
+@@ -3259,12 +3259,18 @@ function doSendFileFD(session, options, fd, headers, streamOptions, err, stat) {
+   // response operation. If statCheck explicitly returns false, the
+   // response is canceled. The user code may also send a separate type
+   // of response so check again for the HEADERS_SENT flag
+-  if ((typeof options.statCheck === 'function' &&
+-       options.statCheck.call(this, stat, headers) === false) ||
+-       (this[kState].flags & STREAM_FLAGS_HEADERS_SENT)) {
+-    tryClose(fd);
+-    return;
++  let shouldSend = false;
++  try {
++    shouldSend = (typeof options.statCheck !== 'function' ||
++      options.statCheck.call(this, stat, headers) !== false) &&
++      !(this[kState].flags & STREAM_FLAGS_HEADERS_SENT);
++  } finally {
++    // Also close the file if statCheck() throws.
++    if (!shouldSend)
++      tryClose(fd);
+   }
++  if (!shouldSend)
++    return;
+ 
+   if (stat.isFile()) {
+     statOptions.length =
+diff --git a/test/parallel/test-http2-respond-file-stat-check-throws.js b/test/parallel/test-http2-respond-file-stat-check-throws.js
+new file mode 100644
+index 000000000000..fafc40289616
+--- /dev/null
++++ b/test/parallel/test-http2-respond-file-stat-check-throws.js
+@@ -0,0 +1,51 @@
++'use strict';
++
++// The file must be closed if the statCheck() callback throws.
++
++const common = require('../common');
++if (!common.hasCrypto)
++  common.skip('missing crypto');
++
++const assert = require('assert');
++const fs = require('fs');
++const http2 = require('http2');
++
++const error = new Error('statCheck failed');
++process.once('uncaughtException', common.mustCall((err) => {
++  assert.strictEqual(err, error);
++}));
++
++let fd;
++const { open, close } = fs;
++fs.open = common.mustCall((path, flags, callback) => {
++  open(path, flags, common.mustSucceed((result) => {
++    fd = result;
++    callback(null, result);
++  }));
++});
++fs.close = common.mustCall((closed, callback) => {
++  assert.strictEqual(closed, fd);
++  close(closed, callback);
++});
++
++const server = http2.createServer();
++server.on('stream', common.mustCall((stream) => {
++  stream.on('error', () => {});
++  stream.respondWithFile(__filename, {}, {
++    statCheck: common.mustCall(() => {
++      setImmediate(() => stream.close());
++      throw error;
++    }),
++  });
++}));
++
++server.listen(0, common.mustCall(() => {
++  const client = http2.connect(`http://localhost:${server.address().port}`);
++  const req = client.request();
++  req.on('error', () => {});
++  req.resume();
++  req.on('close', common.mustCall(() => {
++    client.close();
++    server.close();
++  }));
++}));
