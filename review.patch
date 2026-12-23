@@ -13,7 +13,7 @@ index e488e18db9a7..a2aff327a0cc 100644
      w.destroyed = false;
      w.closed = false;
 diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
-index 8fe29e940571..02472d35bfe0 100644
+index 8fe29e940571..db9a0201ba60 100644
 --- a/lib/internal/streams/readable.js
 +++ b/lib/internal/streams/readable.js
 @@ -22,7 +22,11 @@
@@ -54,7 +54,7 @@ index 8fe29e940571..02472d35bfe0 100644
      src.removeListener('data', ondata);
  
      cleanedUp = true;
-@@ -1075,6 +1073,66 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+@@ -1075,6 +1073,67 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
        ondrain();
    }
  
@@ -112,16 +112,17 @@ index 8fe29e940571..02472d35bfe0 100644
 +    dest.once('finish', onfinish);
 +    if (ondrain) {
 +      dest.on('drain', ondrain);
-+      // The destination can have drained in the meantime.
++      // The destination can have drained in the meantime. Wait until the source
++      // can be resumed.
 +      if (dest.writableNeedDrain === false && isAwaitingDrain(state, dest))
-+        ondrain();
++        process.nextTick(ondrain);
 +    }
 +  }
 +
    function pause() {
      // If the user unpiped during `dest.write()`, it is possible
      // to get stuck in a permanently paused state if that write
-@@ -1101,6 +1159,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+@@ -1101,6 +1160,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
      }
    }
  
@@ -129,7 +130,7 @@ index 8fe29e940571..02472d35bfe0 100644
    src.on('data', ondata);
    function ondata(chunk) {
      debug('ondata');
-@@ -1169,6 +1228,12 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+@@ -1169,6 +1229,12 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
    return dest;
  };
  
@@ -142,7 +143,7 @@ index 8fe29e940571..02472d35bfe0 100644
  function pipeOnDrain(src, dest) {
    return function pipeOnDrainFunctionResult() {
      const state = src._readableState;
-@@ -1208,8 +1273,13 @@ Readable.prototype.unpipe = function(dest) {
+@@ -1208,8 +1274,13 @@ Readable.prototype.unpipe = function(dest) {
      state.pipePause = null;
      this.pause();
  
@@ -156,7 +157,7 @@ index 8fe29e940571..02472d35bfe0 100644
      return this;
    }
  
-@@ -1226,9 +1296,28 @@ Readable.prototype.unpipe = function(dest) {
+@@ -1226,9 +1297,32 @@ Readable.prototype.unpipe = function(dest) {
  
    dest.emit('unpipe', this, unpipeInfo);
  
@@ -174,12 +175,16 @@ index 8fe29e940571..02472d35bfe0 100644
  
 +// Continue the pipes of a closed source that is used again.
 +Readable.prototype._undestroy = function() {
-+  FunctionPrototypeCall(destroyImpl.undestroy, this);
 +  const state = this._readableState;
-+  // One at a time, because an 'unpipe' listener can remove other pipes.
-+  while (state.closedPipes?.length > 0)
-+    ArrayPrototypeShift(state.closedPipes).onreuse();
-+  state.closedPipes = undefined;
++  if (state.closedPipes !== undefined) {
++    // This happens before the source is reset, because `unpipe()` would pause it
++    // otherwise. One at a time, because an 'unpipe' listener can remove other
++    // pipes.
++    while (state.closedPipes?.length > 0)
++      ArrayPrototypeShift(state.closedPipes).onreuse();
++    state.closedPipes = undefined;
++  }
++  FunctionPrototypeCall(destroyImpl.undestroy, this);
 +};
 +
  // Set up data events if they are asked for
@@ -187,10 +192,10 @@ index 8fe29e940571..02472d35bfe0 100644
  Readable.prototype.on = function(ev, fn) {
 diff --git a/test/parallel/test-stream-pipe-source-destroyed.js b/test/parallel/test-stream-pipe-source-destroyed.js
 new file mode 100644
-index 000000000000..73296997c9c3
+index 000000000000..7d6f3af36e30
 --- /dev/null
 +++ b/test/parallel/test-stream-pipe-source-destroyed.js
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,408 @@
 +'use strict';
 +
 +const common = require('../common');
@@ -298,7 +303,11 @@ index 000000000000..73296997c9c3
 +  }));
 +}
 +
-+const readText = (stream) => stream.read()?.toString();
++function readText(stream) {
++  let text = '';
++  for (let chunk; (chunk = stream.read()) !== null;) text += chunk;
++  return text;
++}
 +
 +// A source that is used again is still piped to its destinations, except to
 +// those that were unpiped or that ended in the meantime.
@@ -375,7 +384,7 @@ index 000000000000..73296997c9c3
 +    assert.strictEqual(src.listenerCount('data'), 0);
 +  }), common.mustCall(() => {
 +    assert.strictEqual(src._readableState.pipes.length, 0);
-+    assert.strictEqual(readText(dest), undefined);
++    assert.strictEqual(readText(dest), '');
 +    assert.strictEqual(dest.listenerCount('finish'),
 +                       new PassThrough().listenerCount('finish'));
 +  }));
@@ -463,13 +472,33 @@ index 000000000000..73296997c9c3
 +  const src = new Readable({ read() {} });
 +  const dest = new PassThrough();
 +  src.pipe(dest);
-+  reuse(src, common.mustCall(() => {
++  const piped = count(dest);
++  src.destroy();
++  src.once('close', common.mustCall(() => {
 +    dest.destroy();
-+    dest._undestroy();
-+    src.pipe(dest);
-+  }), common.mustCall(() => {
-+    assert.strictEqual(src.listenerCount('data'), 1);
-+    assert.strictEqual(dest.listenerCount('unpipe'), 1);
++    dest.once('close', common.mustCall(() => {
++      dest._undestroy();
++      src.pipe(dest);
++      src._undestroy();
++      assert.strictEqual(src.listenerCount('data'), 1);
++      assert.deepStrictEqual(count(dest), piped);
++      assert.deepStrictEqual(src._readableState.pipes, [dest]);
++    }));
++  }));
++}
++
++// A source keeps flowing when its only destination closed in the meantime, so
++// that it can still end.
++{
++  const src = new Readable({ read() {} });
++  const dest = new PassThrough();
++  src.pipe(dest);
++  setImmediate(common.mustCall(() => {
++    reuse(src, common.mustCall(() => dest.destroy()), common.mustCall(() => {
++      assert.strictEqual(src._readableState.pipes.length, 0);
++      src.push(null);
++      src.on('end', common.mustCall());
++    }));
 +  }));
 +}
 +

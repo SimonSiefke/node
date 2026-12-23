@@ -1,5 +1,5 @@
 diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
-index 02472d35bfe0..2dfd5839c01d 100644
+index db9a0201ba60..5c76b899429d 100644
 --- a/lib/internal/streams/readable.js
 +++ b/lib/internal/streams/readable.js
 @@ -1117,8 +1117,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {

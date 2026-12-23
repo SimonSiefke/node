@@ -1,0 +1,12 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index db9a0201ba60..8caf33fc3151 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1312,6 +1312,7 @@ Readable.prototype.unpipe = function(dest) {
+ // Continue the pipes of a closed source that is used again.
+ Readable.prototype._undestroy = function() {
+   const state = this._readableState;
++  FunctionPrototypeCall(destroyImpl.undestroy, this);
+   if (state.closedPipes !== undefined) {
+     // This happens before the source is reset, because `unpipe()` would pause it
+     // otherwise. One at a time, because an 'unpipe' listener can remove other
