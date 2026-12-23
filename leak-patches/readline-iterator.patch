@@ -1,0 +1,70 @@
+diff --git a/lib/internal/readline/interface.js b/lib/internal/readline/interface.js
+index a8a16fc4d662..6be92d71ae18 100644
+--- a/lib/internal/readline/interface.js
++++ b/lib/internal/readline/interface.js
+@@ -1631,12 +1631,18 @@ class Interface extends InterfaceConstructor {
+   [SymbolAsyncIterator]() {
+     if (this[kLineObjectStream] === undefined) {
+       kFirstEventParam ??= require('internal/events/symbols').kFirstEventParam;
+-      this[kLineObjectStream] = EventEmitter.on(
++      const iterator = EventEmitter.on(
+         this, 'line', {
+           close: ['close'],
+           highWaterMark: 1024,
+           [kFirstEventParam]: true,
+         });
++      const iteratorReturn = iterator.return;
++      iterator.return = () => {
++        this.close();
++        return iteratorReturn();
++      };
++      this[kLineObjectStream] = iterator;
+     }
+     return this[kLineObjectStream];
+   }
+diff --git a/test/parallel/test-readline-async-iterators-close.js b/test/parallel/test-readline-async-iterators-close.js
+new file mode 100644
+index 000000000000..fc6551670a6f
+--- /dev/null
++++ b/test/parallel/test-readline-async-iterators-close.js
+@@ -0,0 +1,40 @@
++'use strict';
++
++// Leaving a loop over an interface should close the interface and remove its
++// listeners from the input.
++
++const common = require('../common');
++const assert = require('assert');
++const { createInterface } = require('readline');
++const { PassThrough } = require('stream');
++
++const loops = {
++  async break(rl) {
++    // eslint-disable-next-line no-unused-vars
++    for await (const line of rl) break;
++  },
++  async return(rl) {
++    for await (const line of rl) return line;
++  },
++  async throw(rl) {
++    try {
++      for await (const line of rl) throw new Error(line);
++    } catch {
++      // Expected.
++    }
++  },
++};
++
++(async () => {
++  for (const loop of Object.values(loops)) {
++    const input = new PassThrough();
++    const rl = createInterface({ input });
++    rl.on('close', common.mustCall());
++    const left = loop(rl);
++    input.write('a\nb\n');
++    await left;
++    assert.strictEqual(rl.closed, true);
++    assert.strictEqual(input.listenerCount('data'), 0);
++    assert.strictEqual(input.listenerCount('end'), 0);
++  }
++})().then(common.mustCall());
