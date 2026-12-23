@@ -1,0 +1,13 @@
+diff --git a/lib/internal/abort_controller.js b/lib/internal/abort_controller.js
+index 8aec99771b88..651bf24547c8 100644
+--- a/lib/internal/abort_controller.js
++++ b/lib/internal/abort_controller.js
+@@ -129,7 +129,7 @@ function persistSignal(signal) {
+     gcPersistentSignals.add(signal);
+     return;
+   }
+-  for (const sourceSignalRef of signal[kSourceSignals]) {
++  for (const sourceSignalRef of [...signal[kSourceSignals]].slice(-1)) {
+     const sourceSignal = sourceSignalRef.deref();
+     if (sourceSignal !== undefined) {
+       sourceSignal[kPersistentDependants] ??= new SafeSet();

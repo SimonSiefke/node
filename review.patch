@@ -1,358 +1,321 @@
-diff --git a/doc/api/test.md b/doc/api/test.md
-index d78cb3db599b..b09462090ba0 100644
---- a/doc/api/test.md
-+++ b/doc/api/test.md
-@@ -2756,6 +2756,10 @@ added:
- Resets the implementation of the mock function to its original behavior. The
- mock can still be used after calling this function.
+diff --git a/lib/internal/abort_controller.js b/lib/internal/abort_controller.js
+index 279e4bc0fb6d..8aec99771b88 100644
+--- a/lib/internal/abort_controller.js
++++ b/lib/internal/abort_controller.js
+@@ -116,6 +116,45 @@ const dependantSignalsCleanupRegistry = new SafeFinalizationRegistry(
  
-+If the mock was created with [`MockTracker.method`][], `mock.getter()`, or
-+`mock.setter()`, it is also disassociated from its `MockTracker` instance.
-+Later calls to `mock.reset()` and `mock.restoreAll()` do not affect it.
-+
- ## Class: `MockModuleContext`
+ const gcPersistentSignals = new SafeSet();
  
- <!-- YAML
-@@ -2777,7 +2781,8 @@ added:
-   - v20.18.0
- -->
- 
--Resets the implementation of the mock module.
-+Resets the implementation of the mock module and disassociates the mock from its
-+`MockTracker` instance.
- 
- ## Class: `MockPropertyContext`
- 
-@@ -2860,7 +2865,9 @@ Resets the access history of the mocked property.
- ### `ctx.restore()`
- 
- Resets the implementation of the mock property to its original behavior. The
--mock can still be used after calling this function.
-+mock can still be used after calling this function, but it is disassociated from
-+its `MockTracker` instance. Later calls to `mock.reset()` and
-+`mock.restoreAll()` do not affect it.
- 
- ## Class: `MockTracker`
- 
-diff --git a/lib/internal/test_runner/mock/mock.js b/lib/internal/test_runner/mock/mock.js
-index 4861f31b5f29..aa3843e6cf15 100644
---- a/lib/internal/test_runner/mock/mock.js
-+++ b/lib/internal/test_runner/mock/mock.js
-@@ -98,13 +98,15 @@ class MockFunctionContext {
-   #implementation;
-   #restore;
-   #times;
-+  #onRestore;
- 
--  constructor(implementation, restore, times) {
-+  constructor(implementation, restore, times, onRestore) {
-     this.#calls = [];
-     this.#mocks = new SafeMap();
-     this.#implementation = implementation;
-     this.#restore = restore;
-     this.#times = times;
-+    this.#onRestore = onRestore;
-   }
- 
-   /**
-@@ -186,6 +188,7 @@ class MockFunctionContext {
-     if (typeof methodName === 'string') {
-       // This is an object method spy.
-       ObjectDefineProperty(object, methodName, { __proto__: null, ...descriptor });
-+      this.#onRestore(this);
-     } else {
-       // This is a bare function spy. There isn't much to do here but make
-       // the mock call the original function.
-@@ -235,6 +238,7 @@ delete MockFunctionContext.prototype.trackCall;
- delete MockFunctionContext.prototype.nextImpl;
- 
- class MockModuleContext {
-+  #onRestore;
-   #restore;
-   #sharedState;
- 
-@@ -246,6 +250,7 @@ class MockModuleContext {
-     format,
-     fullPath,
-     moduleExports,
-+    onRestore,
-     sharedState,
-     specifier,
-   }) {
-@@ -267,6 +272,7 @@ class MockModuleContext {
-       sharedState.mockMap.set(cjsPath, config);
-     }
- 
-+    this.#onRestore = onRestore;
-     this.#sharedState = sharedState;
-     this.#restore = {
-       __proto__: null,
-@@ -350,6 +356,7 @@ class MockModuleContext {
-       this.#sharedState.mockMap.delete(this.#restore.cjsPath);
-     }
-     this.#restore = undefined;
-+    this.#onRestore(this);
-   }
- }
- 
-@@ -363,14 +370,16 @@ class MockPropertyContext {
-   #descriptor;
-   #accesses;
-   #onceValues;
-+  #onRestore;
- 
--  constructor(object, propertyName, value) {
-+  constructor(object, propertyName, onRestore, value) {
-+    this.#onRestore = onRestore;
-     this.#onceValues = new SafeMap();
-     this.#accesses = [];
-     this.#object = object;
-     this.#propertyName = propertyName;
-     this.#originalValue = object[propertyName];
--    this.#value = arguments.length > 2 ? value : this.#originalValue;
-+    this.#value = arguments.length > 3 ? value : this.#originalValue;
-     this.#descriptor = ObjectGetOwnPropertyDescriptor(object, propertyName);
-     if (!this.#descriptor) {
-       throw new ERR_INVALID_ARG_VALUE(
-@@ -478,14 +487,25 @@ class MockPropertyContext {
-       ...this.#descriptor,
-       value: this.#originalValue,
-     });
-+    this.#onRestore(this);
-   }
- }
- 
- const { restore: restoreProperty } = MockPropertyContext.prototype;
- 
- class MockTracker {
--  #mocks = [];
-+  // Maps the context of each mock to the function that restores it.
-+  #mocks = new SafeMap();
-+  #restoringAll = false;
-   #timers;
-+  // Called when a mock is restored. When only that mock is restored, there is
-+  // nothing left to undo for it, so the tracker does not need to remember it
-+  // until reset() is called. restoreAll() keeps the mocks associated.
-+  #onRestore = (ctx) => {
-+    if (!this.#restoringAll) {
-+      this.#mocks.delete(ctx);
++// Keeps a timeout or composite signal that has listeners alive until it aborts.
++// A composite signal is held by its sources, rather than globally, so that it
++// can be collected together with them when a listener refers to a source.
++// This relies on a source being held by whatever aborts it. A source that is
++// only reachable from a listener and through a WeakRef to its controller, for
++// example the signal of a fetch Request, can be collected before it aborts.
++// Timeout signals are aborted by a timer and foreign sources can't hold
++// anything, so those are held globally. See also holdDependantsGlobally().
++function persistSignal(signal) {
++  if (signal[kTimeout] || signal[kForeignSources]?.size > 0) {
++    gcPersistentSignals.add(signal);
++    return;
++  }
++  for (const sourceSignalRef of signal[kSourceSignals]) {
++    const sourceSignal = sourceSignalRef.deref();
++    if (sourceSignal !== undefined) {
++      sourceSignal[kPersistentDependants] ??= new SafeSet();
++      sourceSignal[kPersistentDependants].add(signal);
 +    }
-+  };
- 
-   /**
-    * Returns the mock timers of this MockTracker instance.
-@@ -523,7 +543,7 @@ class MockTracker {
-     validateObject(options, 'options');
-     const { times = Infinity } = options;
-     validateTimes(times, 'options.times');
--    const ctx = new MockFunctionContext(implementation, { __proto__: null, original }, times);
-+    const ctx = new MockFunctionContext(implementation, { __proto__: null, original }, times, this.#onRestore);
-     return this.#setupMock(ctx, original);
-   }
- 
-@@ -593,7 +613,7 @@ class MockTracker {
-     const restore = { __proto__: null, descriptor, object: objectOrFunction, methodName };
-     const impl = implementation === kDefaultFunction ?
-       original : implementation;
--    const ctx = new MockFunctionContext(impl, restore, times);
-+    const ctx = new MockFunctionContext(impl, restore, times, this.#onRestore);
-     const mock = this.#setupMock(ctx, original);
-     const mockDescriptor = {
-       __proto__: null,
-@@ -760,15 +780,12 @@ class MockTracker {
-       format,
-       fullPath,
-       moduleExports,
-+      onRestore: this.#onRestore,
-       sharedState,
-       specifier: mockSpecifier,
-     });
- 
--    ArrayPrototypePush(this.#mocks, {
--      __proto__: null,
--      ctx,
--      restore: restoreModule,
--    });
-+    this.#mocks.set(ctx, restoreModule);
-     return ctx;
-   }
- 
-@@ -788,13 +805,9 @@ class MockTracker {
-     validateStringOrSymbol(propertyName, 'propertyName');
- 
-     const ctx = arguments.length > 2 ?
--      new MockPropertyContext(object, propertyName, value) :
--      new MockPropertyContext(object, propertyName);
--    ArrayPrototypePush(this.#mocks, {
--      __proto__: null,
--      ctx,
--      restore: restoreProperty,
--    });
-+      new MockPropertyContext(object, propertyName, this.#onRestore, value) :
-+      new MockPropertyContext(object, propertyName, this.#onRestore);
-+    this.#mocks.set(ctx, restoreProperty);
- 
-     return new Proxy(object, {
-       __proto__: null,
-@@ -813,17 +826,20 @@ class MockTracker {
-   reset() {
-     this.restoreAll();
-     this.#timers?.reset();
--    this.#mocks = [];
-+    this.#mocks = new SafeMap();
-   }
- 
-   /**
-    * Restore all mocks created by this MockTracker instance.
-    */
-   restoreAll() {
--    for (let i = 0; i < this.#mocks.length; i++) {
--      const { ctx, restore } = this.#mocks[i];
--
--      FunctionPrototypeCall(restore, ctx);
-+    this.#restoringAll = true;
-+    try {
-+      for (const { 0: ctx, 1: restore } of this.#mocks) {
-+        FunctionPrototypeCall(restore, ctx);
-+      }
-+    } finally {
-+      this.#restoringAll = false;
-     }
-   }
- 
-@@ -889,11 +905,7 @@ class MockTracker {
-       },
-     });
- 
--    ArrayPrototypePush(this.#mocks, {
--      __proto__: null,
--      ctx,
--      restore: restoreFn,
--    });
-+    this.#mocks.set(ctx, restoreFn);
-     return mock;
-   }
- }
-diff --git a/test/parallel/test-runner-mock-module-restore-gc.js b/test/parallel/test-runner-mock-module-restore-gc.js
-new file mode 100644
-index 000000000000..313cf1d7774e
---- /dev/null
-+++ b/test/parallel/test-runner-mock-module-restore-gc.js
-@@ -0,0 +1,23 @@
-+// Flags: --expose-gc --experimental-test-module-mocks
-+'use strict';
-+
-+const common = require('../common');
-+const { isMainThread } = require('node:worker_threads');
-+
-+if (!isMainThread) {
-+  common.skip('registering customization hooks in Workers does not work');
++  }
 +}
 +
-+const { gcUntil } = require('../common/gc');
-+const { mock, test } = require('node:test');
-+
-+test('does not keep a module mock after restoring it', async () => {
-+  const refs = [];
-+  for (let i = 0; i < 10; i++) {
-+    const ctx = mock.module('node:readline', { exports: { fn() {} } });
-+    ctx.restore();
-+    refs.push(new WeakRef(ctx));
++function unpersistSignal(signal) {
++  gcPersistentSignals.delete(signal);
++  const sourceSignals = signal[kSourceSignals];
++  if (sourceSignals === undefined) return;
++  for (const sourceSignalRef of sourceSignals) {
++    sourceSignalRef.deref()?.[kPersistentDependants]?.delete(signal);
 +  }
-+  // The last mock can still be referenced from the stack.
-+  await gcUntil('module', () => refs.filter((ref) => ref.deref()).length <= 1);
-+});
-diff --git a/test/parallel/test-runner-mock-restore-gc.js b/test/parallel/test-runner-mock-restore-gc.js
++}
++
++// For the signal of a controller that is only aborted by a weak abort algorithm:
++// holds the composite signals that follow it globally rather than on `signal`,
++// as nothing else might keep `signal` alive until it aborts. This has to be
++// called before user code can access `signal`.
++function holdDependantsGlobally(signal) {
++  signal[kPersistentDependants] = gcPersistentSignals;
++}
++
+ // Each source signal is registered once, when it gets its first dependant.
+ // When it is collected, remove it from the source signals of its remaining
+ // dependants. Registering per source rather than per (source, dependant) pair
+@@ -147,6 +186,9 @@ const kSourceSignals = Symbol('kSourceSignals');
+ // for as long as it can be aborted by them.
+ const kTimeoutSources = Symbol('kTimeoutSources');
+ const kDependantSignals = Symbol('kDependantSignals');
++// The composite signals that a source keeps alive (see persistSignal()):
++// undefined, a SafeSet, or gcPersistentSignals (see holdDependantsGlobally()).
++const kPersistentDependants = Symbol('kPersistentDependants');
+ // The sources of a composite signal that are not genuine AbortSignals (for
+ // example from a polyfill): undefined, or a SafeSet of the entries following
+ // them (see followForeignSignal()).
+@@ -518,7 +560,7 @@ class AbortSignal extends EventTarget {
+         if (signal[kTimeout] || (signal[kComposite] && hasAbortableSources(signal))) {
+           // Like a strong 'abort' listener, a strong abort algorithm keeps a
+           // timeout or non-empty composite signal alive until it aborts.
+-          gcPersistentSignals.add(signal);
++          persistSignal(signal);
+         }
+       }
+       return entry;
+@@ -550,7 +592,7 @@ class AbortSignal extends EventTarget {
+       }
+       if (--signal.#strongAbortAlgorithms === 0 &&
+           signal[kEvents]?.get('abort') === undefined) {
+-        gcPersistentSignals.delete(signal);
++        unpersistSignal(signal);
+       }
+     };
+ 
+@@ -619,18 +661,18 @@ class AbortSignal extends EventTarget {
+           const dependentSignal = dependentSignalsToAbort[i];
+           runAbort(dependentSignal);
+           // A transitively-aborted dependent signal can never abort again, so there
+-          // is no longer any reason to keep it alive. Dropping it from
+-          // gcPersistentSignals lets it be collected, which in turn prunes its
++          // is no longer any reason to keep it alive. Not persisting it
++          // anymore lets it be collected, which in turn prunes its
+           // WeakRef from its sources' kDependantSignals sets. Otherwise, an observed
+           // composite that follows a long-lived source stays retained forever and
+           // its entry accumulates in that source's kDependantSignals.
+-          gcPersistentSignals.delete(dependentSignal);
++          unpersistSignal(dependentSignal);
+         }
+       }
+ 
+-      // Clean up the signal from gcPersistentSignals. Its sources are left
+-      // alone: whatever keeps them alive is unrelated to this signal.
+-      gcPersistentSignals.delete(signal);
++      // The signal can't abort again. Its sources are left alone: whatever keeps
++      // them alive is unrelated to this signal.
++      unpersistSignal(signal);
+     };
+ 
+     // To run the abort steps for an AbortSignal signal
+@@ -694,6 +736,7 @@ class AbortSignal extends EventTarget {
+     // of live signals and make the call sites that use them polymorphic.
+     this[kWeakRef] = undefined;
+     this[kDependantSignals] = undefined;
++    this[kPersistentDependants] = undefined;
+     if (composite) {
+       this[kTimeout] = false;
+       this[kFollowing] = false;
+@@ -884,7 +927,7 @@ class AbortSignal extends EventTarget {
+       // listener, then we don't want it to be gc'd while the listener
+       // is attached and the timer still hasn't fired. So, we retain a
+       // strong ref that is held for as long as the listener is registered.
+-      gcPersistentSignals.add(this);
++      persistSignal(this);
+     }
+   }
+ 
+@@ -897,7 +940,7 @@ class AbortSignal extends EventTarget {
+         type === 'abort' &&
+         size === 0 &&
+         this.#strongAbortAlgorithms === 0) {
+-      gcPersistentSignals.delete(this);
++      unpersistSignal(this);
+     }
+   }
+ 
+@@ -1141,6 +1184,7 @@ module.exports = {
+   getAbortAlgorithmCount,
+   getAbortReason,
+   getControllerSignal,
++  holdDependantsGlobally,
+   isAbortSignal,
+   isAborted,
+   removeAbortAlgorithm,
+diff --git a/lib/internal/streams/iter/utils.js b/lib/internal/streams/iter/utils.js
+index 98e0f27b7695..46a0b0681baa 100644
+--- a/lib/internal/streams/iter/utils.js
++++ b/lib/internal/streams/iter/utils.js
+@@ -60,6 +60,7 @@ const {
+   AbortController,
+   abortSignal,
+   getControllerSignal,
++  holdDependantsGlobally,
+ } = require('internal/abort_controller');
+ const { RingBuffer } = require('internal/streams/iter/ringbuffer');
+ 
+@@ -259,6 +260,8 @@ class PipelineAbort {
+     let controller = this.#controller;
+     if (controller === null) {
+       controller = this.#controller = new AbortController();
++      // A pull() pipeline follows its signal with a weak abort algorithm.
++      holdDependantsGlobally(getControllerSignal(controller));
+       if (this.aborted) abortSignal(getControllerSignal(controller), this.reason);
+     }
+     return getControllerSignal(controller);
+diff --git a/lib/internal/streams/operators.js b/lib/internal/streams/operators.js
+index a41697803681..bf5eff26fdd0 100644
+--- a/lib/internal/streams/operators.js
++++ b/lib/internal/streams/operators.js
+@@ -26,6 +26,7 @@ const {
+   AbortController,
+   AbortSignal,
+   getControllerSignal,
++  holdDependantsGlobally,
+   signalAbort,
+ } = require('internal/abort_controller');
+ 
+@@ -273,6 +274,7 @@ async function reduce(reducer, initialValue, options) {
+   const signal = getControllerSignal(ac);
+   if (options?.signal) {
+     addAbortAlgorithm(options.signal, () => signalAbort(ac), this);
++    holdDependantsGlobally(signal);
+   }
+   let gotAnyItemFromStream = false;
+   try {
+diff --git a/test/parallel/test-abortsignal-any-listener-gc.js b/test/parallel/test-abortsignal-any-listener-gc.js
 new file mode 100644
-index 000000000000..54f5d009fa9a
+index 000000000000..607d45c78372
 --- /dev/null
-+++ b/test/parallel/test-runner-mock-restore-gc.js
-@@ -0,0 +1,88 @@
-+// Flags: --expose-gc
++++ b/test/parallel/test-abortsignal-any-listener-gc.js
+@@ -0,0 +1,137 @@
++// Flags: --expose-gc --experimental-stream-iter
 +'use strict';
 +
-+require('../common');
++// A signal from AbortSignal.any() that is listened to stays alive for as long
++// as one of its sources can abort it, and is collected together with them.
++
++const common = require('../common');
 +const { gcUntil } = require('../common/gc');
 +const assert = require('node:assert');
-+const { mock, test } = require('node:test');
++const { EventEmitter, once } = require('node:events');
++const { Readable } = require('node:stream');
++const { from, pull } = require('node:stream/iter');
++const { test } = require('node:test');
++
++async function collectGarbage() {
++  for (let i = 0; i < 5; i++) await globalThis.gc({ execution: 'async' });
++}
 +
 +const cases = {
-+  method: (object) => mock.method(object, 'method').mock.restore(),
-+  times: (object) => {
-+    mock.method(object, 'method', () => {}, { times: 1 });
-+    object.method();
++  'addEventListener': (controller, signal) => {
++    signal.addEventListener('abort', () => controller);
 +  },
-+  property: (object) => mock.property(object, 'value', 2).mock.restore(),
++  'onabort': (controller, signal) => {
++    signal.onabort = () => controller;
++  },
++  'events.once': (controller, signal) => {
++    const emitter = new EventEmitter();
++    emitter.controller = controller;
++    once(emitter, 'event', { signal });
++  },
 +};
 +
-+for (const [name, run] of Object.entries(cases)) {
-+  test(`does not keep the object after restoring a mock (${name})`, async () => {
++for (const [name, listen] of Object.entries(cases)) {
++  test(`collects a controller used by a listener of any() (${name})`, async () => {
 +    const refs = [];
 +    for (let i = 0; i < 10; i++) {
-+      const object = { method() {}, value: 1 };
-+      run(object);
-+      refs.push(new WeakRef(object));
++      const controller = new AbortController();
++      const other = new AbortController();
++      listen(controller, AbortSignal.any([controller.signal, other.signal]));
++      refs.push(new WeakRef(controller));
 +    }
++    // The last controller can still be referenced from the stack.
 +    await gcUntil(name, () => refs.filter((ref) => ref.deref()).length <= 1);
 +  });
 +}
 +
-+test('reset() does not touch a mock that was already restored', () => {
-+  const object = { method: () => 1 };
-+  mock.method(object, 'method', () => 2).mock.restore();
-+  object.method = () => 3;
-+  mock.reset();
-+  assert.strictEqual(object.method(), 3);
++// The sources of a composite signal, of which only the one of `controller` is
++// still used. It is the first or the last one.
++function getSources(controller, i) {
++  const { signal } = new AbortController();
++  return i % 2 ? [signal, controller.signal] : [controller.signal, signal];
++}
++
++test('keeps a composite signal with a listener while a source is alive', async () => {
++  const controller = new AbortController();
++  let calls = 0;
++  for (let i = 0; i < 10; i++) {
++    const signal = AbortSignal.any(getSources(controller, i));
++    signal.addEventListener('abort', () => { calls++; });
++  }
++  await collectGarbage();
++  controller.abort();
++  assert.strictEqual(calls, 10);
 +});
 +
-+test('restoreAll() keeps the mocks associated with the tracker', () => {
-+  const object = { method: () => 1, value: 1 };
-+  const original = object.method;
-+  const method = mock.method(object, 'method', () => 2);
-+  mock.property(object, 'value', 2);
-+  const fn = mock.fn(() => 1, () => 2);
-+
-+  mock.restoreAll();
-+  assert.strictEqual(object.method, original);
-+  assert.strictEqual(object.value, 1);
-+  assert.strictEqual(fn(), 1);
-+
-+  // The tracker restores all of them again.
-+  object.method = method;
-+  object.value = 3;
-+  fn.mock.mockImplementation(() => 3);
-+  mock.restoreAll();
-+  assert.strictEqual(object.method, original);
-+  assert.strictEqual(object.value, 1);
-+  assert.strictEqual(fn(), 1);
-+  mock.reset();
++test('keeps a composite signal used by events.once() while a source is alive', async () => {
++  const controller = new AbortController();
++  let calls = 0;
++  for (let i = 0; i < 10; i++) {
++    const signal = AbortSignal.any(getSources(controller, i));
++    once(new EventEmitter(), 'event', { signal }).catch(() => { calls++; });
++  }
++  await collectGarbage();
++  controller.abort();
++  await new Promise(setImmediate);
++  assert.strictEqual(calls, 10);
 +});
 +
-+test('restore() keeps a mock function associated with the tracker', () => {
-+  const fn = mock.fn(() => 1, () => 2);
-+  fn.mock.restore();
-+  fn.mock.mockImplementation(() => 3);
-+  assert.strictEqual(fn(), 3);
-+  mock.restoreAll();
-+  assert.strictEqual(fn(), 1);
-+  mock.reset();
++test('releases a composite signal when events.once() is done', async () => {
++  const controller = new AbortController();
++  const refs = [];
++  for (let i = 0; i < 10; i++) {
++    const emitter = new EventEmitter();
++    const signal = AbortSignal.any([controller.signal]);
++    const promise = once(emitter, 'event', { signal });
++    emitter.emit('event');
++    await promise;
++    refs.push(new WeakRef(signal));
++  }
++  await gcUntil('events.once', () => refs.filter((ref) => ref.deref()).length <= 1);
++  controller.abort();
 +});
 +
-+test('restoreAll() restores a mock that is created while it runs', () => {
-+  const other = { method: () => 1 };
-+  let createMock = false;
-+  const object = new Proxy({ method() {} }, {
-+    defineProperty(target, key, descriptor) {
-+      if (createMock) {
-+        createMock = false;
-+        mock.method(other, 'method', () => 2);
-+      }
-+      return Reflect.defineProperty(target, key, descriptor);
-+    },
++test('keeps a composite signal with a timeout when another source is collected', async () => {
++  // The timer of AbortSignal.timeout() does not keep the process alive.
++  const interval = setInterval(() => {}, 1000);
++  const promises = [];
++  for (let i = 0; i < 10; i++) {
++    promises.push(new Promise((resolve) => {
++      const timeout = AbortSignal.timeout(common.platformTimeout(200));
++      AbortSignal.any([new AbortController().signal, timeout])
++        .addEventListener('abort', resolve);
++    }));
++  }
++  await collectGarbage();
++  await Promise.all(promises);
++  clearInterval(interval);
++});
++
++// These functions pass on a signal that is only held weakly by the signal that
++// aborts it.
++const weaklyHeld = {
++  'Readable.prototype.reduce': (callback, signal) =>
++    Readable.from([1]).reduce((_, value, options) => callback(options.signal), 0, { signal }),
++  'stream/iter': async (callback, signal) => {
++    for await (const _ of pull(from('a'), (_, options) => callback(options.signal), { signal }));
++  },
++};
++
++for (const [name, run] of Object.entries(weaklyHeld)) {
++  test(`keeps a composite signal of a weakly held signal (${name})`, async () => {
++    const controller = new AbortController();
++    let started = 0;
++    let calls = 0;
++    for (let i = 0; i < 10; i++) {
++      run((signal) => new Promise((resolve, reject) => {
++        started++;
++        AbortSignal.any([signal]).addEventListener('abort', () => reject(new Error('aborted')));
++      }), controller.signal).catch(() => { calls++; });
++    }
++    while (started < 10) await new Promise(setImmediate);
++    await collectGarbage();
++    controller.abort();
++    await new Promise(setImmediate);
++    assert.strictEqual(calls, 10);
 +  });
-+  mock.method(object, 'method');
-+  createMock = true;
-+  mock.restoreAll();
-+  assert.strictEqual(other.method(), 1);
-+  mock.reset();
-+});
++}

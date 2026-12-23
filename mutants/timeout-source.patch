@@ -1,0 +1,13 @@
+diff --git a/lib/internal/abort_controller.js b/lib/internal/abort_controller.js
+index 8aec99771b88..8972a3647fb9 100644
+--- a/lib/internal/abort_controller.js
++++ b/lib/internal/abort_controller.js
+@@ -125,7 +125,7 @@ const gcPersistentSignals = new SafeSet();
+ // Timeout signals are aborted by a timer and foreign sources can't hold
+ // anything, so those are held globally. See also holdDependantsGlobally().
+ function persistSignal(signal) {
+-  if (signal[kTimeout] || signal[kForeignSources]?.size > 0) {
++  if ((signal[kTimeout] && !signal[kComposite]) || signal[kForeignSources]?.size > 0) {
+     gcPersistentSignals.add(signal);
+     return;
+   }

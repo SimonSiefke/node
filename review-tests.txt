@@ -1,1 +1,1 @@
-parallel/test-runner-mock* parallel/test-fetch-mock
+parallel/test-abort* parallel/test-stream-* parallel/test-events* wpt/test-abort
