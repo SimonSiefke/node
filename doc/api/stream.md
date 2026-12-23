@@ -641,7 +641,8 @@ on a [`Readable`][] stream, removing this [`Writable`][] from its set of
 destinations.
 
 This is also emitted in case this [`Writable`][] stream emits an error when a
-[`Readable`][] stream pipes into it.
+[`Readable`][] stream pipes into it, and when the [`Readable`][] stream is
+destroyed before it ended.
 
 ```js
 const writer = getWritableStreamSomehow();
@@ -1548,7 +1549,8 @@ reader.on('end', () => {
 One important caveat is that if the `Readable` stream emits an error during
 processing, the `Writable` destination _is not closed_ automatically. If an
 error occurs, it will be necessary to _manually_ close each stream in order
-to prevent memory leaks.
+to prevent memory leaks. The destination is unpiped when the `Readable` stream
+closes after it was destroyed.
 
 The [`process.stderr`][] and [`process.stdout`][] `Writable` streams are never
 closed until the Node.js process exits, regardless of the specified options.
