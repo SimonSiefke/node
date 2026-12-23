@@ -36,13 +36,53 @@ test('reset() does not touch a mock that was already restored', () => {
 });
 
 test('restoreAll() keeps the mocks associated with the tracker', () => {
+  const object = { method: () => 1, value: 1 };
+  const original = object.method;
+  const method = mock.method(object, 'method', () => 2);
+  mock.property(object, 'value', 2);
   const fn = mock.fn(() => 1, () => 2);
-  assert.strictEqual(fn(), 2);
+
   mock.restoreAll();
+  assert.strictEqual(object.method, original);
+  assert.strictEqual(object.value, 1);
   assert.strictEqual(fn(), 1);
+
+  // The tracker restores all of them again.
+  object.method = method;
+  object.value = 3;
+  fn.mock.mockImplementation(() => 3);
+  mock.restoreAll();
+  assert.strictEqual(object.method, original);
+  assert.strictEqual(object.value, 1);
+  assert.strictEqual(fn(), 1);
+  mock.reset();
+});
+
+test('restore() keeps a mock function associated with the tracker', () => {
+  const fn = mock.fn(() => 1, () => 2);
+  fn.mock.restore();
   fn.mock.mockImplementation(() => 3);
   assert.strictEqual(fn(), 3);
   mock.restoreAll();
   assert.strictEqual(fn(), 1);
+  mock.reset();
+});
+
+test('restoreAll() restores a mock that is created while it runs', () => {
+  const other = { method: () => 1 };
+  let createMock = false;
+  const object = new Proxy({ method() {} }, {
+    defineProperty(target, key, descriptor) {
+      if (createMock) {
+        createMock = false;
+        mock.method(other, 'method', () => 2);
+      }
+      return Reflect.defineProperty(target, key, descriptor);
+    },
+  });
+  mock.method(object, 'method');
+  createMock = true;
+  mock.restoreAll();
+  assert.strictEqual(other.method(), 1);
   mock.reset();
 });

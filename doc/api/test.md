@@ -2756,6 +2756,10 @@ added:
 Resets the implementation of the mock function to its original behavior. The
 mock can still be used after calling this function.
 
+If the mock was created with [`MockTracker.method`][], `mock.getter()`, or
+`mock.setter()`, it is also disassociated from its `MockTracker` instance.
+Later calls to `mock.reset()` and `mock.restoreAll()` do not affect it.
+
 ## Class: `MockModuleContext`
 
 <!-- YAML
@@ -2777,7 +2781,8 @@ added:
   - v20.18.0
 -->
 
-Resets the implementation of the mock module.
+Resets the implementation of the mock module and disassociates the mock from its
+`MockTracker` instance.
 
 ## Class: `MockPropertyContext`
 
@@ -2860,7 +2865,9 @@ Resets the access history of the mocked property.
 ### `ctx.restore()`
 
 Resets the implementation of the mock property to its original behavior. The
-mock can still be used after calling this function.
+mock can still be used after calling this function, but it is disassociated from
+its `MockTracker` instance. Later calls to `mock.reset()` and
+`mock.restoreAll()` do not affect it.
 
 ## Class: `MockTracker`
 
