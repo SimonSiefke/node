@@ -1,13 +1,13 @@
-diff --git a/lib/internal/streams/destroy.js b/lib/internal/streams/destroy.js
-index b0e243a25fdb..7a19009de0ab 100644
---- a/lib/internal/streams/destroy.js
-+++ b/lib/internal/streams/destroy.js
-@@ -183,7 +183,7 @@ function undestroy() {
-   if (r) {
-     if (r.openPipes) {
-       for (let i = 0; i < r.openPipes.length; i++)
--        r.openPipes[i].listeners.strengthen(r.openPipes[i]);
-+        ;
-     }
-     r.constructed = true;
-     r.closed = false;
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 10f9bc903b64..1857174e4b1d 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1017,7 +1017,7 @@ function updateOpenPipes(state) {
+   const { openPipes } = state;
+   if ((state[kState] & kDestroyed) === 0) {
+     for (let i = 0; i < openPipes.length; i++)
+-      openPipes[i].listeners.strengthen(openPipes[i]);
++      ;
+   } else if ((state[kState] & kEndEmitted) === 0) {
+     for (let i = 0; i < openPipes.length; i++)
+       openPipes[i].listeners.weaken();

@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 10f9bc903b64..d1168b8327ef 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1333,7 +1333,7 @@ Readable.prototype.unpipe = function(dest) {
+ // example with `dest.removeAllListeners()`.
+ function forgetOpenPipes(state) {
+   if (state.pipes.length === 0 && state.openPipes?.length > 0)
+-    state.openPipes = [];
++    ;
+ }
+ 
+ // Set up data events if they are asked for

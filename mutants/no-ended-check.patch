@@ -1,13 +1,13 @@
-diff --git a/lib/internal/streams/destroy.js b/lib/internal/streams/destroy.js
-index b0e243a25fdb..10fcc690bc77 100644
---- a/lib/internal/streams/destroy.js
-+++ b/lib/internal/streams/destroy.js
-@@ -75,7 +75,7 @@ function destroy(err, cb) {
-     r[kState] |= kDestroyed;
-     // Destinations must not keep a destroyed source alive. A source that has
-     // ended still waits for them to finish.
--    if (r.openPipes && !r.endEmitted) {
-+    if (r.openPipes) {
-       for (let i = 0; i < r.openPipes.length; i++)
-         r.openPipes[i].listeners.weaken();
-     }
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 10f9bc903b64..f184af69b1ba 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1018,7 +1018,7 @@ function updateOpenPipes(state) {
+   if ((state[kState] & kDestroyed) === 0) {
+     for (let i = 0; i < openPipes.length; i++)
+       openPipes[i].listeners.strengthen(openPipes[i]);
+-  } else if ((state[kState] & kEndEmitted) === 0) {
++  } else {
+     for (let i = 0; i < openPipes.length; i++)
+       openPipes[i].listeners.weaken();
+   }

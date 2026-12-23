@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 10f9bc903b64..67fafd6722cb 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1020,7 +1020,7 @@ function updateOpenPipes(state) {
+       openPipes[i].listeners.strengthen(openPipes[i]);
+   } else if ((state[kState] & kEndEmitted) === 0) {
+     for (let i = 0; i < openPipes.length; i++)
+-      openPipes[i].listeners.weaken();
++      ;
+   }
+ }
+ 
