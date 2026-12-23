@@ -48,7 +48,14 @@ jobs:
           ninja -C out/Release node
           mkdir "$RUNNER_TEMP/binary"
           cp out/Release/node review.patch "$RUNNER_TEMP/binary"
-          cd "$RUNNER_TEMP/binary" && sha256sum node review.patch | tee SHA256SUMS
+          # Broken variants, to check that the new tests notice them.
+          for patch in $(ls mutants/*.patch 2>/dev/null); do
+            git apply "$patch"
+            ninja -C out/Release node
+            cp out/Release/node "$RUNNER_TEMP/binary/node-$(basename "$patch" .patch)"
+            git apply -R "$patch"
+          done
+          cd "$RUNNER_TEMP/binary" && sha256sum node* review.patch | tee SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: review-binary

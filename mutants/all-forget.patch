@@ -1,0 +1,13 @@
+diff --git a/lib/internal/test_runner/mock/mock.js b/lib/internal/test_runner/mock/mock.js
+index aa3843e6cf15..d8d058d6ac1b 100644
+--- a/lib/internal/test_runner/mock/mock.js
++++ b/lib/internal/test_runner/mock/mock.js
+@@ -502,7 +502,7 @@ class MockTracker {
+   // nothing left to undo for it, so the tracker does not need to remember it
+   // until reset() is called. restoreAll() keeps the mocks associated.
+   #onRestore = (ctx) => {
+-    if (!this.#restoringAll) {
++    if (true) {
+       this.#mocks.delete(ctx);
+     }
+   };

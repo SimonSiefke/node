@@ -1,0 +1,12 @@
+diff --git a/lib/internal/test_runner/mock/mock.js b/lib/internal/test_runner/mock/mock.js
+index aa3843e6cf15..8d54961a7aed 100644
+--- a/lib/internal/test_runner/mock/mock.js
++++ b/lib/internal/test_runner/mock/mock.js
+@@ -185,6 +185,7 @@ class MockFunctionContext {
+   restore() {
+     const { descriptor, object, original, methodName } = this.#restore;
+ 
++    if (typeof methodName !== 'string') this.#onRestore(this);
+     if (typeof methodName === 'string') {
+       // This is an object method spy.
+       ObjectDefineProperty(object, methodName, { __proto__: null, ...descriptor });
