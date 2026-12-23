@@ -10,6 +10,7 @@ const { pipeline: pipelinePromise } = require('stream/promises');
 
 // Errors that are thrown in the hooks of web streams are not reported.
 const reasons = [];
+const unexpected = [];
 const isLockedError = { code: 'ERR_INVALID_STATE' };
 
 function lock(stream) {
@@ -36,7 +37,7 @@ function createWebSource() {
 
 function createWebDestination() {
   return new WritableStream({
-    close: common.mustNotCall(),
+    close: () => unexpected.push('close'),
     abort: common.mustCall((reason) => {
       reasons.push(reason);
     }),
@@ -63,7 +64,7 @@ testLocked(createSource(), lock(new TransformStream()).writable);
 testLocked(createWebSource(), lock(new TransformStream()).writable);
 
 // There are other stages before the locked destination.
-testLocked(createSource(), { readable: createWebSource(), writable: new WritableStream() },
+testLocked(createSource(), { readable: createWebSource(), writable: createWebDestination() },
            lock(new TransformStream()).writable);
 testLocked(createSource(), new TransformStream(), lock(new TransformStream()).writable);
 testLocked(createWebSource(), new TransformStream(), lock(new TransformStream()).writable);
@@ -73,8 +74,10 @@ testLocked(createSource(), new TransformStream(), passThrough, lock(new Transfor
 // An iterator is closed.
 {
   const emitter = new EventEmitter();
-  testLocked(on(emitter, 'data'), lock(new TransformStream()).writable);
-  assert.strictEqual(emitter.listenerCount('data'), 0);
+  pipeline(on(emitter, 'data'), lock(new TransformStream()).writable, common.mustCall((err) => {
+    assert.throws(() => { throw err; }, isLockedError);
+    assert.strictEqual(emitter.listenerCount('data'), 0);
+  }));
 }
 
 // A stream in the middle is locked.
@@ -111,18 +114,44 @@ testLocked(createSource(), lock(Duplex.toWeb(new PassThrough(), { readableType: 
   testLocked(createSource(), transform, new PassThrough());
 }
 
-// Locked streams still work for the owner of the lock.
+// Whoever reads from the last stream gets the error.
 {
-  const transforms = [new TransformStream(), new TransformStream()];
-  const writers = transforms.map((transform) => transform.writable.getWriter());
-  testLocked(createSource(), ...transforms, new PassThrough());
-  transforms.forEach((transform, i) => {
-    writers[i].write('a').then(common.mustCall());
-    transform.readable.getReader().read().then(common.mustCall(({ value }) => {
-      assert.strictEqual(value, 'a');
-    }));
-  });
+  const destination = new TransformStream();
+  testLocked(createSource(), lock(new TransformStream()), destination);
+  assert.rejects(destination.readable.getReader().read(), isLockedError).then(common.mustCall());
 }
+
+// The readable side of the last stream is not used by the pipeline.
+testLocked(createSource(), lock(new TransformStream()), {
+  readable: new ReadableStream({ cancel: () => unexpected.push('cancel') }),
+  writable: createWebDestination(),
+});
+
+// The writable side of the first stream is not used by the pipeline.
+{
+  const transform = new TransformStream();
+  const writer = transform.writable.getWriter();
+  const destination = new PassThrough({ objectMode: true });
+  pipeline(transform, destination, common.mustSucceed());
+  destination.on('data', common.mustCall((chunk) => assert.strictEqual(chunk, 'a')));
+  writer.write('a').then(() => writer.close()).then(common.mustCall());
+}
+
+// The stream is not locked anymore when the pipeline uses it.
+{
+  const { readable, writable } = new TransformStream();
+  const writer = writable.getWriter();
+  pipeline(() => {
+    writer.releaseLock();
+    return ['a'];
+  }, writable, common.mustSucceed());
+  readable.pipeTo(new WritableStream()).then(common.mustCall());
+}
+
+// A stream that is not writable at all.
+pipeline(createSource(), new TransformStream().readable, new PassThrough(), common.mustCall((err) => {
+  assert.strictEqual(err.name, 'TypeError');
+}));
 
 // The stream gets locked while the pipeline is started.
 {
@@ -139,8 +168,8 @@ testLocked(createSource(), lock(Duplex.toWeb(new PassThrough(), { readableType: 
 }
 
 process.on('exit', () => {
-  assert.strictEqual(reasons.length, 6);
-  for (const reason of reasons) {
-    assert.throws(() => { throw reason; }, isLockedError);
-  }
+  assert.deepStrictEqual(unexpected, []);
+  // A source that is already being read is canceled without a reason.
+  assert.strictEqual(reasons.filter((reason) => reason === undefined).length, 1);
+  assert.strictEqual(reasons.filter((reason) => reason?.code === 'ERR_INVALID_STATE').length, 7);
 });
