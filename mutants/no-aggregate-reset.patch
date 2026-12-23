@@ -1,0 +1,12 @@
+diff --git a/src/node_sqlite.cc b/src/node_sqlite.cc
+index 9a45c1de4315..97ec79410394 100644
+--- a/src/node_sqlite.cc
++++ b/src/node_sqlite.cc
+@@ -582,7 +582,6 @@ class CustomAggregate {
+     // SQLite finishes the aggregates of an unfinished query when its statement
+     // is finalized. JavaScript cannot run when that happens in a destructor.
+     if (!self->db_ || self->db_->IsInDestructor()) {
+-      if (is_final) DestroyAggregateData(ctx);
+       return;
+     }
+     CallbackDepthGuard guard(self->db_.get());
