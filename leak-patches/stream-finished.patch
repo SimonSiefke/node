@@ -1,5 +1,5 @@
 diff --git a/lib/internal/streams/end-of-stream.js b/lib/internal/streams/end-of-stream.js
-index d22e20ed1ff9..6fa5a677415c 100644
+index d22e20ed1ff9..ad51575e7395 100644
 --- a/lib/internal/streams/end-of-stream.js
 +++ b/lib/internal/streams/end-of-stream.js
 @@ -7,6 +7,7 @@ const {
@@ -10,19 +10,7 @@ index d22e20ed1ff9..6fa5a677415c 100644
    Symbol,
    SymbolDispose,
  } = primordials;
-@@ -353,6 +354,11 @@ function eos(stream, options, callback) {
-       disposable[SymbolDispose]();
-       ReflectApply(originalCallback, stream, args);
-     });
-+    const removeListeners = cleanup;
-+    cleanup = () => {
-+      disposable[SymbolDispose]();
-+      removeListeners();
-+    };
-   }
- 
-   return cleanup;
-@@ -367,37 +373,69 @@ function eosWeb(stream, options, callback) {
+@@ -367,37 +368,69 @@ function eosWeb(stream, options, callback) {
      callback = once(callback);
    }
  
@@ -116,22 +104,22 @@ index d22e20ed1ff9..6fa5a677415c 100644
  }
  
  function finished(stream, opts) {
-diff --git a/test/parallel/test-stream-finished-cleanup-signal.js b/test/parallel/test-stream-finished-cleanup-signal.js
+diff --git a/test/parallel/test-webstreams-finished-cleanup.js b/test/parallel/test-webstreams-finished-cleanup.js
 new file mode 100644
-index 000000000000..877f8082ce00
+index 000000000000..07a20c920245
 --- /dev/null
-+++ b/test/parallel/test-stream-finished-cleanup-signal.js
-@@ -0,0 +1,98 @@
++++ b/test/parallel/test-webstreams-finished-cleanup.js
+@@ -0,0 +1,89 @@
 +// Flags: --expose-gc
 +'use strict';
 +
 +// The cleanup function of finished() must remove everything that was added to
-+// the stream and to the signal, see lib/internal/streams/end-of-stream.js.
++// a web stream and to the signal.
 +
 +const common = require('../common');
 +const assert = require('assert');
 +const { AsyncLocalStorage } = require('async_hooks');
-+const { finished, PassThrough } = require('stream');
++const { finished } = require('stream');
 +const { finished: finishedPromise } = require('stream/promises');
 +const { gcUntil, onGC } = require('../common/gc');
 +
@@ -152,11 +140,6 @@ index 000000000000..877f8082ce00
 +
 +(async () => {
 +  // The signal does not keep the stream.
-+  await testReleased('node stream', () => {
-+    const stream = new PassThrough();
-+    finished(stream, { signal }, common.mustNotCall())();
-+    return stream;
-+  });
 +  await testReleased('web stream', () => {
 +    const stream = pending();
 +    finished(stream, { signal }, common.mustNotCall())();
@@ -164,7 +147,7 @@ index 000000000000..877f8082ce00
 +  });
 +
 +  // The stream does not keep the callback.
-+  for (const stream of [new PassThrough(), pending(), pendingWritable()]) {
++  for (const stream of [pending(), pendingWritable()]) {
 +    await testReleased('callback', () => {
 +      const callback = () => {};
 +      finished(stream, callback)();
@@ -187,14 +170,10 @@ index 000000000000..877f8082ce00
 +// The callback is not called after cleanup.
 +{
 +  const controller = new AbortController();
-+  for (const stream of [new PassThrough().resume(), new ReadableStream({ start(c) { c.close(); } })]) {
-+    finished(stream, common.mustNotCall())();
-+    finished(stream, { signal: controller.signal }, common.mustNotCall())();
-+    finished(stream, { signal: AbortSignal.abort() }, common.mustNotCall())();
-+    if (stream instanceof PassThrough) {
-+      stream.end();
-+    }
-+  }
++  const stream = new ReadableStream({ start(c) { c.close(); } });
++  finished(stream, common.mustNotCall())();
++  finished(stream, { signal: controller.signal }, common.mustNotCall())();
++  finished(stream, { signal: AbortSignal.abort() }, common.mustNotCall())();
 +  controller.abort();
 +}
 +
