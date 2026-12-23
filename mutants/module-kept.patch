@@ -1,0 +1,13 @@
+diff --git a/src/node_sqlite.cc b/src/node_sqlite.cc
+index b95d41f74cf0..db0e0c9f4111 100644
+--- a/src/node_sqlite.cc
++++ b/src/node_sqlite.cc
+@@ -1941,7 +1941,7 @@ void Database::ReleaseModule(std::unique_ptr<VirtualTableModule> mod) {
+   env()->SetImmediate(
+       [weak = BaseObjectWeakPtr<Database>(this)](Environment* env) {
+         BaseObjectPtr<Database> db(weak.get());
+-        if (db) db->DeleteReleasedModules();
++        
+       },
+       CallbackFlags::kUnrefed);
+ }

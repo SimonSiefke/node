@@ -1,5 +1,5 @@
 diff --git a/src/node_sqlite.cc b/src/node_sqlite.cc
-index c807cfcc9177..9a45c1de4315 100644
+index c807cfcc9177..b95d41f74cf0 100644
 --- a/src/node_sqlite.cc
 +++ b/src/node_sqlite.cc
 @@ -63,6 +63,7 @@ using v8::Null;
@@ -10,7 +10,7 @@ index c807cfcc9177..9a45c1de4315 100644
  using v8::Promise;
  using v8::PropertyCallbackInfo;
  using v8::PropertyHandlerFlags;
-@@ -425,6 +426,48 @@ inline MaybeLocal<Value> NullableSQLiteStringToValue(Isolate* isolate,
+@@ -425,6 +426,50 @@ inline MaybeLocal<Value> NullableSQLiteStringToValue(Isolate* isolate,
        .As<Value>();
  }
  
@@ -50,6 +50,8 @@ index c807cfcc9177..9a45c1de4315 100644
 +    return;
 +  }
 +  Isolate* isolate = owner->env()->isolate();
++  // The value stays on the owner when execution is terminating.
++  if (isolate->IsExecutionTerminating()) return;
 +  HandleScope handle_scope(isolate);
 +  Local<Value> values = owner->object()->GetInternalField(field_).As<Value>();
 +  USE(values.As<Object>()->DeletePrivate(owner->env()->context(),
@@ -59,7 +61,7 @@ index c807cfcc9177..9a45c1de4315 100644
  class CustomAggregate {
   public:
    explicit CustomAggregate(Environment* env,
-@@ -437,10 +480,10 @@ class CustomAggregate {
+@@ -437,10 +482,10 @@ class CustomAggregate {
        : env_(env),
          db_(std::move(db)),
          use_bigint_args_(use_bigint_args),
@@ -74,7 +76,7 @@ index c807cfcc9177..9a45c1de4315 100644
      db_->user_defined_functions_.insert(this);
    }
  
-@@ -474,7 +517,7 @@ class CustomAggregate {
+@@ -474,7 +519,7 @@ class CustomAggregate {
    static inline void xStepBase(sqlite3_context* ctx,
                                 int argc,
                                 sqlite3_value** argv,
@@ -83,7 +85,7 @@ index c807cfcc9177..9a45c1de4315 100644
      CustomAggregate* self =
          static_cast<CustomAggregate*>(sqlite3_user_data(ctx));
      CallbackDepthGuard guard(self->db_.get());
-@@ -517,6 +560,7 @@ class CustomAggregate {
+@@ -517,6 +562,7 @@ class CustomAggregate {
      Local<Value> ret;
      if (!(self->*mptr)
               .Get(isolate)
@@ -91,7 +93,7 @@ index c807cfcc9177..9a45c1de4315 100644
               ->Call(env->context(), recv, argc + 1, js_argv.data())
               .ToLocal(&ret)) {
        self->db_->SetIgnoreNextSQLiteError(true);
-@@ -535,6 +579,12 @@ class CustomAggregate {
+@@ -535,6 +581,12 @@ class CustomAggregate {
    static inline void xValueBase(sqlite3_context* ctx, bool is_final) {
      CustomAggregate* self =
          static_cast<CustomAggregate*>(sqlite3_user_data(ctx));
@@ -104,7 +106,7 @@ index c807cfcc9177..9a45c1de4315 100644
      CallbackDepthGuard guard(self->db_.get());
      Environment* env = self->env_;
      Isolate* isolate = env->isolate();
-@@ -553,8 +603,7 @@ class CustomAggregate {
+@@ -553,8 +605,7 @@ class CustomAggregate {
  
      Local<Value> result;
      if (!self->result_fn_.IsEmpty()) {
@@ -114,7 +116,7 @@ index c807cfcc9177..9a45c1de4315 100644
        Local<Value> js_arg[] = {Local<Value>::New(isolate, agg->value)};
  
        if (!fn->Call(env->context(), Null(isolate), 1, js_arg)
-@@ -579,10 +628,9 @@ class CustomAggregate {
+@@ -579,10 +630,9 @@ class CustomAggregate {
    }
  
    static void DestroyAggregateData(sqlite3_context* ctx) {
@@ -128,7 +130,7 @@ index c807cfcc9177..9a45c1de4315 100644
    }
  
    aggregate_data* GetAggregate(sqlite3_context* ctx) {
-@@ -590,7 +638,7 @@ class CustomAggregate {
+@@ -590,7 +640,7 @@ class CustomAggregate {
          sqlite3_aggregate_context(ctx, sizeof(aggregate_data)));
      if (!agg->initialized) {
        Isolate* isolate = env_->isolate();
@@ -137,7 +139,7 @@ index c807cfcc9177..9a45c1de4315 100644
        if (start_v->IsFunction()) {
          auto fn = start_v.As<Function>();
          MaybeLocal<Value> retval =
-@@ -616,10 +664,10 @@ class CustomAggregate {
+@@ -616,10 +666,10 @@ class CustomAggregate {
    Environment* env_;
    BaseObjectWeakPtr<Database> db_;
    bool use_bigint_args_;
@@ -152,7 +154,7 @@ index c807cfcc9177..9a45c1de4315 100644
  };
  
  class BackupJob : public ThreadPoolWork {
-@@ -815,8 +863,8 @@ UserDefinedFunction::UserDefinedFunction(Environment* env,
+@@ -815,8 +865,8 @@ UserDefinedFunction::UserDefinedFunction(Environment* env,
                                           BaseObjectWeakPtr<Database> db,
                                           bool use_bigint_args)
      : env_(env),
@@ -162,7 +164,7 @@ index c807cfcc9177..9a45c1de4315 100644
        use_bigint_args_(use_bigint_args) {
    db_->user_defined_functions_.insert(this);
  }
-@@ -834,7 +882,7 @@ void UserDefinedFunction::xFunc(sqlite3_context* ctx,
+@@ -834,7 +884,7 @@ void UserDefinedFunction::xFunc(sqlite3_context* ctx,
    Environment* env = self->env_;
    Isolate* isolate = env->isolate();
    auto recv = Undefined(isolate);
@@ -171,7 +173,7 @@ index c807cfcc9177..9a45c1de4315 100644
    LocalVector<Value> js_argv(isolate);
    js_argv.reserve(argc);
  
-@@ -1073,7 +1121,7 @@ VirtualTableModule::VirtualTableModule(Environment* env,
+@@ -1073,7 +1123,7 @@ VirtualTableModule::VirtualTableModule(Environment* env,
                                         bool direct_only)
      : env_(env),
        db_(std::move(db)),
@@ -180,7 +182,7 @@ index c807cfcc9177..9a45c1de4315 100644
        schema_sql_(std::move(schema_sql)),
        num_columns_(num_columns),
        hidden_col_indices_(std::move(hidden_col_indices)),
-@@ -1405,7 +1453,7 @@ int VirtualTableModule::xFilter(sqlite3_vtab_cursor* pCursor,
+@@ -1405,7 +1455,7 @@ int VirtualTableModule::xFilter(sqlite3_vtab_cursor* pCursor,
  
    // Call the rows() function.
    auto recv = Undefined(isolate);
@@ -189,7 +191,7 @@ index c807cfcc9177..9a45c1de4315 100644
    MaybeLocal<Value> retval =
        fn->Call(env->context(), recv, js_args.size(), js_args.data());
    Local<Value> result;
-@@ -1584,7 +1632,12 @@ int VirtualTableModule::xRowid(sqlite3_vtab_cursor* pCursor,
+@@ -1584,7 +1634,10 @@ int VirtualTableModule::xRowid(sqlite3_vtab_cursor* pCursor,
  }
  
  void VirtualTableModule::xDestroyModule(void* pAux) {
@@ -197,16 +199,27 @@ index c807cfcc9177..9a45c1de4315 100644
 +  std::unique_ptr<VirtualTableModule> mod(
 +      static_cast<VirtualTableModule*>(pAux));
 +  Database* db = mod->db_.get();
-+  if (db != nullptr && db->IsInDestructor()) {
-+    db->released_modules_.push_back(std::move(mod));
-+  }
++  if (db != nullptr) db->ReleaseModule(std::move(mod));
  }
  
  Database::Database(Environment* env,
-@@ -1880,6 +1933,12 @@ void Database::FinalizeStatements() {
+@@ -1880,6 +1933,25 @@ void Database::FinalizeStatements() {
    }
  }
  
++void Database::ReleaseModule(std::unique_ptr<VirtualTableModule> mod) {
++  released_modules_.push_back(std::move(mod));
++  // The handle is empty when this database is being garbage collected. The
++  // modules are deleted together with it then.
++  if (released_modules_.size() > 1 || persistent().IsEmpty()) return;
++  env()->SetImmediate(
++      [weak = BaseObjectWeakPtr<Database>(this)](Environment* env) {
++        BaseObjectPtr<Database> db(weak.get());
++        if (db) db->DeleteReleasedModules();
++      },
++      CallbackFlags::kUnrefed);
++}
++
 +void Database::DeleteReleasedModules() {
 +  // Deleting a module can cause a garbage collection, which can add modules.
 +  std::vector<std::unique_ptr<VirtualTableModule>> modules;
@@ -216,7 +229,7 @@ index c807cfcc9177..9a45c1de4315 100644
  void Database::TrackStatement(Statement* statement) {
    statements_.insert(statement);
  }
-@@ -2268,6 +2327,7 @@ void Database::Close(const FunctionCallbackInfo<Value>& args) {
+@@ -2268,6 +2340,7 @@ void Database::Close(const FunctionCallbackInfo<Value>& args) {
    db->permission_vfs_.reset();
    // Backups can defer SQLite destruction until after the connection is closed.
    db->user_defined_functions_.clear();
@@ -224,7 +237,7 @@ index c807cfcc9177..9a45c1de4315 100644
  }
  
  void Database::Dispose(const v8::FunctionCallbackInfo<v8::Value>& args) {
-@@ -2784,6 +2844,7 @@ void Database::CreateModule(const FunctionCallbackInfo<Value>& args) {
+@@ -2784,6 +2857,7 @@ void Database::CreateModule(const FunctionCallbackInfo<Value>& args) {
    Environment* env = Environment::GetCurrent(args);
    THROW_AND_RETURN_ON_BAD_STATE(env, !db->IsOpen(), "database is not open");
    THROW_AND_RETURN_IF_IN_AUTHORIZER(env, db);
@@ -232,7 +245,7 @@ index c807cfcc9177..9a45c1de4315 100644
  
    if (!args[0]->IsString()) {
      THROW_ERR_INVALID_ARG_TYPE(env->isolate(),
-@@ -3585,7 +3646,8 @@ Statement::Statement(Environment* env,
+@@ -3585,7 +3659,8 @@ Statement::Statement(Environment* env,
                       Local<Object> object,
                       BaseObjectPtr<Database> db,
                       StatementPtr stmt)
@@ -242,7 +255,7 @@ index c807cfcc9177..9a45c1de4315 100644
    db_->TrackStatement(this);
    MakeWeak();
    use_big_ints_ = db_->use_big_ints();
-@@ -3600,6 +3662,8 @@ Statement::~Statement() {
+@@ -3600,6 +3675,8 @@ Statement::~Statement() {
    // Runs from a garbage collection callback, so finalizing the statement here
    // must not reach back into JavaScript. The scope has to live here rather than
    // in Close(), which is shared with the JS-facing close() and dispose().
@@ -251,7 +264,7 @@ index c807cfcc9177..9a45c1de4315 100644
    DestructorScope destructor_scope(db_.get());
    Close();
  }
-@@ -3614,8 +3678,10 @@ void Statement::Close() {
+@@ -3614,8 +3691,10 @@ void Statement::Close() {
  
  void Statement::Finalize() {
    TraceEventSuppressionGuard trace_guard(db_.get());
@@ -263,7 +276,7 @@ index c807cfcc9177..9a45c1de4315 100644
  }
  
  void Statement::InvalidateColumnNameCache() {
-@@ -4719,7 +4785,7 @@ BaseObjectPtr<Statement> SQLTagStore::PrepareStatement(
+@@ -4719,7 +4798,7 @@ BaseObjectPtr<Statement> SQLTagStore::PrepareStatement(
  
    BaseObjectPtr<Statement> stmt = nullptr;
    if (session->sql_tags_.Exists(sql)) {
@@ -272,7 +285,7 @@ index c807cfcc9177..9a45c1de4315 100644
      if (stmt->IsFinalized()) {
        session->sql_tags_.Erase(sql);
        stmt = nullptr;
-@@ -4756,7 +4822,8 @@ BaseObjectPtr<Statement> SQLTagStore::PrepareStatement(
+@@ -4756,7 +4835,8 @@ BaseObjectPtr<Statement> SQLTagStore::PrepareStatement(
        return BaseObjectPtr<Statement>();
      }
  
@@ -282,15 +295,7 @@ index c807cfcc9177..9a45c1de4315 100644
      stmt = stmt_obj;
    }
  
-@@ -4823,6 +4890,7 @@ Local<FunctionTemplate> Statement::GetConstructorTemplate(Environment* env) {
- BaseObjectPtr<Statement> Statement::Create(Environment* env,
-                                            BaseObjectPtr<Database> db,
-                                            StatementPtr stmt) {
-+  db->DeleteReleasedModules();
-   Local<Object> obj;
-   if (!GetConstructorTemplate(env)
-            ->InstanceTemplate()
-@@ -4837,7 +4905,8 @@ BaseObjectPtr<Statement> Statement::Create(Environment* env,
+@@ -4837,7 +4917,8 @@ BaseObjectPtr<Statement> Statement::Create(Environment* env,
  StatementIterator::StatementIterator(Environment* env,
                                       Local<Object> object,
                                       BaseObjectPtr<Statement> stmt)
@@ -300,7 +305,7 @@ index c807cfcc9177..9a45c1de4315 100644
    MakeWeak();
    done_ = false;
    statement_reset_generation_ = stmt_->reset_generation_;
-@@ -5002,7 +5071,8 @@ Session::Session(Environment* env,
+@@ -5002,7 +5083,8 @@ Session::Session(Environment* env,
                   SessionPtr session)
      : BaseObject(env, object),
        session_(std::move(session)),
@@ -311,7 +316,7 @@ index c807cfcc9177..9a45c1de4315 100644
    MakeWeak();
  }
 diff --git a/src/node_sqlite.h b/src/node_sqlite.h
-index bdcd8c985446..4ed8e3a40bf3 100644
+index bdcd8c985446..cd500cff1f42 100644
 --- a/src/node_sqlite.h
 +++ b/src/node_sqlite.h
 @@ -207,6 +207,7 @@ class StatementExecutionHelper {
@@ -364,22 +369,22 @@ index bdcd8c985446..4ed8e3a40bf3 100644
      kInternalFieldCount
    };
  
-@@ -278,6 +309,8 @@ class Database : public BaseObject {
+@@ -278,6 +309,11 @@ class Database : public BaseObject {
                             void* p,
                             void* x);
    void FinalizeStatements();
-+  // Deletes the modules that SQLite released during a garbage collection.
++  // SQLite can release a replaced module during a garbage collection, or while
++  // it runs a statement. Deleting the module uses the JavaScript heap, so it is
++  // deleted later.
++  void ReleaseModule(std::unique_ptr<VirtualTableModule> mod);
 +  void DeleteReleasedModules();
    void RemoveBackup(BackupJob* backup);
    void AddBackup(BackupJob* backup);
    void FinalizeBackups();
-@@ -380,6 +413,10 @@ class Database : public BaseObject {
+@@ -380,6 +416,7 @@ class Database : public BaseObject {
    std::set<BackupJob*> backups_;
    std::unordered_set<Session*> sessions_;
    std::unordered_set<Statement*> statements_;
-+  // SQLite releases a replaced module together with the last statement that
-+  // uses it. When that happens in a destructor, the module is kept here until
-+  // the JavaScript heap can be used again.
 +  std::vector<std::unique_ptr<VirtualTableModule>> released_modules_;
    // Weak ref: BindingData is the sole owner of Channels, so a strong ref here
    // would outlive the binding that backs it during environment cleanup.
@@ -494,10 +499,10 @@ index bdcd8c985446..4ed8e3a40bf3 100644
    std::vector<int> hidden_col_indices_;
 diff --git a/test/parallel/test-sqlite-gc.js b/test/parallel/test-sqlite-gc.js
 new file mode 100644
-index 000000000000..25481020c804
+index 000000000000..9f05594fbfd5
 --- /dev/null
 +++ b/test/parallel/test-sqlite-gc.js
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,204 @@
 +// Flags: --expose-gc
 +'use strict';
 +
@@ -606,8 +611,8 @@ index 000000000000..25481020c804
 +  });
 +}
 +
-+// SQLite releases a replaced module when the last statement that uses it is
-+// finalized, which can happen during a garbage collection.
++// SQLite releases a replaced module when it isn't used anymore. This can happen
++// during a garbage collection, or while SQLite runs a statement.
 +function createModule(db, value) {
 +  function* rows() { yield [db ? value : 0]; }
 +  db.createModule('m', { columns: [{ name: 'a', type: 'INTEGER' }], rows });
@@ -622,11 +627,8 @@ index 000000000000..25481020c804
 +    assert.strictEqual(db.prepare('SELECT a FROM m').get().a, i);
 +  }
 +  createModule(db, 10);
-+  await gcUntil('replaced modules', () => {
-+    // The old modules are released by the next statement.
-+    db.prepare('SELECT a FROM m').get();
-+    return refs.filter((ref) => ref.deref()).length <= 1;
-+  });
++  assert.strictEqual(db.prepare('SELECT a FROM m').get().a, 10);
++  await gcUntil('replaced modules', () => refs.filter((ref) => ref.deref()).length <= 1);
 +  assert.strictEqual(db.prepare('SELECT a FROM m').get().a, 10);
 +});
 +
@@ -658,6 +660,28 @@ index 000000000000..25481020c804
 +    refs.push(new WeakRef(db));
 +  }
 +  await gcUntil('databases', () => refs.filter((ref) => ref.deref()).length <= 1);
++});
++
++test('releases replaced modules while a statement runs', () => {
++  const columns = [{ name: 'a', type: 'INTEGER' }];
++  const rows = () => [];
++  for (let i = 0; i < 1000; i++) {
++    const db = new Database(':memory:');
++    db.exec('CREATE TABLE t (a INTEGER PRIMARY KEY)');
++    const insert = db.prepare('INSERT INTO t VALUES (1)');
++    for (let j = 0; j < 46; j++) {
++      db.createModule(`m${j}`, { columns, rows });
++      db.exec(`SELECT a FROM m${j}`);
++    }
++    for (let j = 0; j < 46; j++) db.createModule(`m${j}`, { columns, rows });
++    for (let j = 0; j < 20; j++) db.createSession();
++    // Moves the start of the next garbage collection.
++    globalThis.junk = new Array(i % 101).fill(i);
++    // SQLite releases the old modules while it goes through the sessions. A
++    // garbage collection at that point would delete the sessions.
++    insert.run();
++    db.close();
++  }
 +});
 +
 +for (const method of ['close', 'deserialize']) {
