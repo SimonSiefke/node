@@ -20,3 +20,6 @@ cache.set(url, 'constructor', job);
 assert.strictEqual(cache.get(url, 'constructor'), job);
 cache.delete(url, '__proto__');
 assert.strictEqual(cache.get(url, '__proto__'), undefined);
+assert.strictEqual(cache.get(url, 'constructor'), job);
+cache.delete(url, 'constructor');
+assert.strictEqual(cache.size, 0);
