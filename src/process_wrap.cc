@@ -116,6 +116,9 @@ class ProcessWrap : public HandleWrap {
                    AsyncWrap::PROVIDER_PROCESSWRAP) {
     process_.pid = 0;
     MarkAsUninitialized();
+    // There is no libuv handle to close until a process is spawned, so the
+    // object can be garbage collected.
+    MakeWeak();
   }
 
   static Maybe<uv_stream_t*> StreamForWrap(Environment* env,
@@ -326,6 +329,7 @@ class ProcessWrap : public HandleWrap {
     }
 
     if (err == 0) {
+      wrap->ClearWeak();
       err = uv_spawn(env->event_loop(), &wrap->process_, &options);
       wrap->MarkAsInitialized();
     }
