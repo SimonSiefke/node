@@ -1,13 +1,13 @@
 diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
-index 10f9bc903b64..9a8bfee7c5e9 100644
+index 75acf0f8ca8e..0cf181035f01 100644
 --- a/lib/internal/streams/readable.js
 +++ b/lib/internal/streams/readable.js
-@@ -1175,7 +1175,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+@@ -1230,7 +1230,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+     // Cleanup event handlers once the pipe is broken.
      listeners.remove();
      const index = ArrayPrototypeIndexOf(state.openPipes, pipe);
-     if (index !== -1)
--      ArrayPrototypeSplice(state.openPipes, index, 1);
-+      ;
+-    if (index !== -1)
++    if (index === -2)
+       ArrayPrototypeSplice(state.openPipes, index, 1);
      src.removeListener('end', onend);
      src.removeListener('end', unpipe);
-     src.removeListener('data', ondata);

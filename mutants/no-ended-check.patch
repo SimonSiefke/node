@@ -1,13 +1,13 @@
 diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
-index 10f9bc903b64..f184af69b1ba 100644
+index 75acf0f8ca8e..d6beb5d84db3 100644
 --- a/lib/internal/streams/readable.js
 +++ b/lib/internal/streams/readable.js
-@@ -1018,7 +1018,7 @@ function updateOpenPipes(state) {
-   if ((state[kState] & kDestroyed) === 0) {
-     for (let i = 0; i < openPipes.length; i++)
-       openPipes[i].listeners.strengthen(openPipes[i]);
--  } else if ((state[kState] & kEndEmitted) === 0) {
-+  } else {
-     for (let i = 0; i < openPipes.length; i++)
+@@ -1017,7 +1017,7 @@ Readable.prototype._read = function(n) {
+ // still waits for them to finish.
+ function updateOpenPipes(state, destroyed) {
+   const { openPipes } = state;
+-  const weak = destroyed && (state[kState] & kEndEmitted) === 0;
++  const weak = destroyed;
+   for (let i = 0; i < openPipes.length; i++) {
+     if (weak)
        openPipes[i].listeners.weaken();
-   }

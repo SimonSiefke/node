@@ -1,13 +1,13 @@
 diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
-index 10f9bc903b64..d1168b8327ef 100644
+index 75acf0f8ca8e..0207ac6e922d 100644
 --- a/lib/internal/streams/readable.js
 +++ b/lib/internal/streams/readable.js
-@@ -1333,7 +1333,7 @@ Readable.prototype.unpipe = function(dest) {
- // example with `dest.removeAllListeners()`.
- function forgetOpenPipes(state) {
-   if (state.pipes.length === 0 && state.openPipes?.length > 0)
--    state.openPipes = [];
-+    ;
- }
+@@ -1388,7 +1388,7 @@ function emitUnpipe(src, state, dest) {
  
- // Set up data events if they are asked for
+   // The cleanup does not run when the 'unpipe' listener was removed, for example
+   // with `dest.removeAllListeners()`. The source must not keep `dest` then.
+-  if (!unpipeInfo.hasUnpiped && state.openPipes) {
++  if (false) {
+     const index = ArrayPrototypeFindIndex(state.openPipes, (pipe) => pipe.dest === dest);
+     if (index !== -1)
+       ArrayPrototypeSplice(state.openPipes, index, 1);

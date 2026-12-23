@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 75acf0f8ca8e..4fdc66bd9e99 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1114,7 +1114,7 @@ class PipeListeners {
+ 
+     this.onunpipe = function onunpipe(readable, unpipeInfo) {
+       debug('onunpipe');
+-      const openPipes = readable?._readableState?.openPipes;
++      getPipe(); const openPipes = readable?._readableState?.openPipes;
+       for (let i = 0; i < openPipes?.length; i++) {
+         if (openPipes[i].listeners === listeners) {
+           openPipes[i].onunpipe(readable, unpipeInfo);

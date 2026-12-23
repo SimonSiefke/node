@@ -1,8 +1,8 @@
 diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
-index 10f9bc903b64..a3e863a6c142 100644
+index 75acf0f8ca8e..52d25a5a06ae 100644
 --- a/lib/internal/streams/readable.js
 +++ b/lib/internal/streams/readable.js
-@@ -1253,7 +1253,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+@@ -1309,7 +1309,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
  
    // The source can already be destroyed.
    if ((state[kState] & (kDestroyed | kEndEmitted)) === kDestroyed)

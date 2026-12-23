@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 75acf0f8ca8e..a5fccc8cf165 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -2330,7 +2330,7 @@ function endReadableNT(state, stream) {
+   if ((state[kState] & (kErrored | kCloseEmitted | kEndEmitted)) === 0 && state.length === 0) {
+     state[kState] |= kEndEmitted;
+     if ((state[kState] & kDestroyed) !== 0 && state.openPipes)
+-      updateOpenPipes(state, true);
++      ;
+     stream.emit('end');
+ 
+     if (stream.writable && stream.allowHalfOpen === false) {

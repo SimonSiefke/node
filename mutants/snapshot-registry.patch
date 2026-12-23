@@ -1,13 +1,13 @@
 diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
-index 10f9bc903b64..d0a9fb1766b9 100644
+index 75acf0f8ca8e..7fdac5d188aa 100644
 --- a/lib/internal/streams/readable.js
 +++ b/lib/internal/streams/readable.js
-@@ -1051,7 +1051,7 @@ class PipeListeners {
+@@ -1093,7 +1093,7 @@ class PipeListeners {
        if (weakPipe === undefined) {
          weakPipe = new SafeWeakRef(pipe);
          // V8 cannot serialize a registry that has something to clean up.
 -        if (!isBuildingSnapshot()) {
 +        if (true) {
-           pipeRegistry ??= new SafeFinalizationRegistry(removePipeListeners);
+           pipeRegistry ??= new SafeFinalizationRegistry(onPipeCollected);
            // `dest` can lead back to the source, so the registry must not keep it.
            pipeRegistry.register(pipe, new SafeWeakRef(this));

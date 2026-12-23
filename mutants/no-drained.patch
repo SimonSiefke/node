@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 75acf0f8ca8e..402c483a074a 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1106,7 +1106,7 @@ class PipeListeners {
+     // destroyed.
+     this.strengthen = (value) => {
+       pipe = value;
+-      if (drained) {
++      if (false) {
+         drained = false;
+         pipe.ondrain();
+       }
