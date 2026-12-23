@@ -207,6 +207,7 @@ class StatementExecutionHelper {
 };
 
 class Database;
+class VirtualTableModule;
 
 class BindingData : public BaseObject {
  public:
@@ -228,12 +229,15 @@ class BindingData : public BaseObject {
   static void RegisterExternalReferences(ExternalReferenceRegistry* registry);
 };
 
-// Keeps a JavaScript value alive for as long as the JavaScript object of `owner`
-// is alive, or until this object is destroyed. A strong handle would also keep
-// `owner` alive when the value can reach it, for example a user-defined function
-// that uses its own database. The value is stored on the object of `owner`
-// instead, in the internal field `field`, where the garbage collector can see
-// the whole cycle.
+// Keeps a JavaScript value alive for as long as the JavaScript object of
+// `owner` is alive, or until this object is destroyed. A strong handle would
+// also keep `owner` alive when the value can reach it, for example a
+// user-defined function that uses its own database. The value is stored on the
+// object of `owner` instead, in the internal field `field`, where the garbage
+// collector can see the whole cycle.
+//
+// Destroying this object changes the object of `owner`. This is not allowed
+// during a garbage collection, except when `owner` itself is being collected.
 class OwnedValue {
  public:
   OwnedValue() = default;
@@ -305,6 +309,8 @@ class Database : public BaseObject {
                            void* p,
                            void* x);
   void FinalizeStatements();
+  // Deletes the modules that SQLite released during a garbage collection.
+  void DeleteReleasedModules();
   void RemoveBackup(BackupJob* backup);
   void AddBackup(BackupJob* backup);
   void FinalizeBackups();
@@ -407,6 +413,10 @@ class Database : public BaseObject {
   std::set<BackupJob*> backups_;
   std::unordered_set<Session*> sessions_;
   std::unordered_set<Statement*> statements_;
+  // SQLite releases a replaced module together with the last statement that
+  // uses it. When that happens in a destructor, the module is kept here until
+  // the JavaScript heap can be used again.
+  std::vector<std::unique_ptr<VirtualTableModule>> released_modules_;
   // Weak ref: BindingData is the sole owner of Channels, so a strong ref here
   // would outlive the binding that backs it during environment cleanup.
   BaseObjectWeakPtr<diagnostics_channel::Channel> trace_channel_;

@@ -517,7 +517,7 @@ class CustomAggregate {
   static inline void xStepBase(sqlite3_context* ctx,
                                int argc,
                                sqlite3_value** argv,
-                               OwnedValue CustomAggregate::*mptr) {
+                               OwnedValue CustomAggregate::* mptr) {
     CustomAggregate* self =
         static_cast<CustomAggregate*>(sqlite3_user_data(ctx));
     CallbackDepthGuard guard(self->db_.get());
@@ -603,8 +603,7 @@ class CustomAggregate {
 
     Local<Value> result;
     if (!self->result_fn_.IsEmpty()) {
-      Local<Function> fn =
-          self->result_fn_.Get(isolate).As<Function>();
+      Local<Function> fn = self->result_fn_.Get(isolate).As<Function>();
       Local<Value> js_arg[] = {Local<Value>::New(isolate, agg->value)};
 
       if (!fn->Call(env->context(), Null(isolate), 1, js_arg)
@@ -629,8 +628,8 @@ class CustomAggregate {
   }
 
   static void DestroyAggregateData(sqlite3_context* ctx) {
-    aggregate_data* agg = static_cast<aggregate_data*>(
-        sqlite3_aggregate_context(ctx, 0));
+    aggregate_data* agg =
+        static_cast<aggregate_data*>(sqlite3_aggregate_context(ctx, 0));
     if (agg != nullptr) agg->value.Reset();
   }
 
@@ -1633,7 +1632,12 @@ int VirtualTableModule::xRowid(sqlite3_vtab_cursor* pCursor,
 }
 
 void VirtualTableModule::xDestroyModule(void* pAux) {
-  delete static_cast<VirtualTableModule*>(pAux);
+  std::unique_ptr<VirtualTableModule> mod(
+      static_cast<VirtualTableModule*>(pAux));
+  Database* db = mod->db_.get();
+  if (db != nullptr && db->IsInDestructor()) {
+    db->released_modules_.push_back(std::move(mod));
+  }
 }
 
 Database::Database(Environment* env,
@@ -1927,6 +1931,12 @@ void Database::FinalizeStatements() {
     statements_.erase(it);
     stmt->Finalize();
   }
+}
+
+void Database::DeleteReleasedModules() {
+  // Deleting a module can cause a garbage collection, which can add modules.
+  std::vector<std::unique_ptr<VirtualTableModule>> modules;
+  modules.swap(released_modules_);
 }
 
 void Database::TrackStatement(Statement* statement) {
@@ -2317,6 +2327,7 @@ void Database::Close(const FunctionCallbackInfo<Value>& args) {
   db->permission_vfs_.reset();
   // Backups can defer SQLite destruction until after the connection is closed.
   db->user_defined_functions_.clear();
+  db->DeleteReleasedModules();
 }
 
 void Database::Dispose(const v8::FunctionCallbackInfo<v8::Value>& args) {
@@ -2833,6 +2844,7 @@ void Database::CreateModule(const FunctionCallbackInfo<Value>& args) {
   Environment* env = Environment::GetCurrent(args);
   THROW_AND_RETURN_ON_BAD_STATE(env, !db->IsOpen(), "database is not open");
   THROW_AND_RETURN_IF_IN_AUTHORIZER(env, db);
+  db->DeleteReleasedModules();
 
   if (!args[0]->IsString()) {
     THROW_ERR_INVALID_ARG_TYPE(env->isolate(),
@@ -3666,8 +3678,10 @@ void Statement::Close() {
 
 void Statement::Finalize() {
   TraceEventSuppressionGuard trace_guard(db_.get());
-  statement_.reset();
   InvalidateColumnNameCache();
+  // Closing a virtual table cursor can run JavaScript. This statement can be
+  // garbage collected during that, so it must not be used afterwards.
+  StatementPtr statement = std::move(statement_);
 }
 
 void Statement::InvalidateColumnNameCache() {
@@ -4876,6 +4890,7 @@ Local<FunctionTemplate> Statement::GetConstructorTemplate(Environment* env) {
 BaseObjectPtr<Statement> Statement::Create(Environment* env,
                                            BaseObjectPtr<Database> db,
                                            StatementPtr stmt) {
+  db->DeleteReleasedModules();
   Local<Object> obj;
   if (!GetConstructorTemplate(env)
            ->InstanceTemplate()

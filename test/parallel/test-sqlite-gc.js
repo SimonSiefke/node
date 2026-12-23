@@ -83,15 +83,103 @@ test('keeps the database while a statement or an iterator is in use', () => {
   assert.strictEqual(iterator.next().value.value, 1);
 });
 
-test('collects an unfinished aggregate query', async () => {
+for (const query of [
+  'SELECT a(a) FROM t GROUP BY a',
+  'SELECT a(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t',
+]) {
+  test(`collects an unfinished aggregate query: ${query}`, async () => {
+    const refs = [];
+    for (let i = 0; i < 10; i++) {
+      const db = new Database(':memory:');
+      db.exec('CREATE TABLE t (a); INSERT INTO t VALUES (1), (1), (2), (2)');
+      db.aggregate('a', {
+        start: () => ({ db, sum: 0 }),
+        step: (state, value) => ({ db, sum: state.sum + value }),
+        inverse: (state, value) => ({ db, sum: state.sum - value }),
+        result: (state) => state.sum,
+      });
+      const iterator = db.prepare(query).iterate();
+      iterator.next();
+      refs.push(new WeakRef(db));
+    }
+    await gcUntil('unfinished', () => refs.filter((ref) => ref.deref()).length <= 1);
+  });
+}
+
+// SQLite releases a replaced module when the last statement that uses it is
+// finalized, which can happen during a garbage collection.
+function createModule(db, value) {
+  function* rows() { yield [db ? value : 0]; }
+  db.createModule('m', { columns: [{ name: 'a', type: 'INTEGER' }], rows });
+  return new WeakRef(rows);
+}
+
+test('collects replaced modules that were used by a statement', async () => {
+  const db = new Database(':memory:');
   const refs = [];
   for (let i = 0; i < 10; i++) {
+    refs.push(createModule(db, i));
+    assert.strictEqual(db.prepare('SELECT a FROM m').get().a, i);
+  }
+  createModule(db, 10);
+  await gcUntil('replaced modules', () => {
+    // The old modules are released by the next statement.
+    db.prepare('SELECT a FROM m').get();
+    return refs.filter((ref) => ref.deref()).length <= 1;
+  });
+  assert.strictEqual(db.prepare('SELECT a FROM m').get().a, 10);
+});
+
+test('collects replaced callbacks while the database is in use', async () => {
+  const db = new Database(':memory:');
+  const refs = [];
+  for (let i = 0; i < 10; i++) {
+    const fn = () => i;
+    const step = (state, value) => i;
+    const result = () => i;
+    db.function('f', fn);
+    db.aggregate('a', { start: 0, step, result });
+    refs.push(new WeakRef(fn), new WeakRef(step), new WeakRef(result));
+  }
+  // The callbacks of the last registration are still in use.
+  await gcUntil('replaced callbacks', () => refs.filter((ref) => ref.deref()).length <= 3);
+  assert.strictEqual(db.prepare('SELECT f() AS value').get().value, 9);
+  assert.strictEqual(db.prepare('SELECT a(1) AS value').get().value, 9);
+});
+
+test('collects databases with a replaced module that was used by a statement', async () => {
+  const refs = [];
+  for (let i = 0; i < 100; i++) {
     const db = new Database(':memory:');
-    db.exec('CREATE TABLE t (a); INSERT INTO t VALUES (1), (1), (2), (2)');
-    db.aggregate('a', { start: 0, step: (sum, value) => sum + value, result: () => (db ? 1 : 0) });
-    const iterator = db.prepare('SELECT a(a) FROM t GROUP BY a').iterate();
-    iterator.next();
+    for (let j = 0; j < 3; j++) {
+      createModule(db, j);
+      assert.strictEqual(db.prepare('SELECT a FROM m').get().a, j);
+    }
     refs.push(new WeakRef(db));
   }
-  await gcUntil('unfinished', () => refs.filter((ref) => ref.deref()).length <= 1);
+  await gcUntil('databases', () => refs.filter((ref) => ref.deref()).length <= 1);
 });
+
+for (const method of ['close', 'deserialize']) {
+  test(`${method}() can collect the statement of an open cursor`, () => {
+    const db = new Database(':memory:');
+    const buffer = db.serialize();
+    let closed = 0;
+    db.createModule('m', {
+      columns: [{ name: 'a', type: 'INTEGER' }],
+      *rows() {
+        try {
+          yield [1];
+          yield [2];
+        } finally {
+          globalThis.gc();
+          closed++;
+        }
+      },
+    });
+    // The same name twice, so that the statement caches the column names.
+    (() => { db.prepare('SELECT a, a FROM m').iterate().next(); })();
+    db[method](buffer);
+    assert.strictEqual(closed, 1);
+  });
+}
