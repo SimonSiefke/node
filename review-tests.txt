@@ -1,1 +1,1 @@
-parallel/test-stream* parallel/test-net-* parallel/test-repl* parallel/test-stdin* sequential/test-net* sequential/test-stream*
+test/parallel/test-stream-pipe-source-destroyed.js

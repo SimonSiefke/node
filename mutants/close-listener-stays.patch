@@ -1,9 +1,9 @@
 diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
-index efba620a2d6e..d16d58cc7991 100644
+index 02472d35bfe0..15270b67952a 100644
 --- a/lib/internal/streams/readable.js
 +++ b/lib/internal/streams/readable.js
-@@ -1070,7 +1070,6 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
-     dest.removeListener('unpipe', onunpipe);
+@@ -1054,7 +1054,6 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+     removeDestListeners();
      src.removeListener('end', onend);
      src.removeListener('end', unpipe);
 -    src.removeListener('close', onsrcclose);

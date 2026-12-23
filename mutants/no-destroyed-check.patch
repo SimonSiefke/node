@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 02472d35bfe0..d8ed61b91dc2 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1091,7 +1091,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+   // still have data to deliver.
+   let closedPipe;
+   function onsrcclose() {
+-    if (cleanedUp || closedPipe !== undefined || !state.destroyed ||
++    if (cleanedUp || closedPipe !== undefined ||
+         (state[kState] & kEndEmitted) !== 0) {
+       return;
+     }

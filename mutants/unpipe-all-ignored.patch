@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 02472d35bfe0..d76e8e3e1d9e 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1279,7 +1279,7 @@ Readable.prototype.unpipe = function(dest) {
+     for (let i = 0; i < dests.length; i++)
+       dests[i].emit('unpipe', this, { hasUnpiped: false });
+     for (let i = 0; i < closedPipes?.length; i++)
+-      closedPipes[i].onunpipe(this, { hasUnpiped: false });
++      ;
+     return this;
+   }
+ 

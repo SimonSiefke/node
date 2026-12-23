@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 02472d35bfe0..8808e7c0cc4d 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1128,7 +1128,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+     if (ondrain) {
+       dest.on('drain', ondrain);
+       // The destination can have drained in the meantime.
+-      if (dest.writableNeedDrain === false && isAwaitingDrain(state, dest))
++      if (dest.writableNeedDrain === false && false)
+         ondrain();
+     }
+   }

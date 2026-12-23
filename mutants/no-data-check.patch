@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 02472d35bfe0..541135d5aead 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1112,7 +1112,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+     closedPipe = undefined;
+     // Nothing is written to the destination anymore when the listeners of the
+     // source were removed.
+-    if (src.listenerCount('data', ondata) === 0)
++    if (false)
+       return;
+     // This listener has to run before the one of a newer pipe to `dest`.
+     prependListener(dest, 'unpipe', onunpipe);

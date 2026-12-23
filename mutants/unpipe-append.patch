@@ -1,0 +1,13 @@
+diff --git a/lib/internal/streams/readable.js b/lib/internal/streams/readable.js
+index 02472d35bfe0..022ae5ef93f1 100644
+--- a/lib/internal/streams/readable.js
++++ b/lib/internal/streams/readable.js
+@@ -1115,7 +1115,7 @@ Readable.prototype.pipe = function(dest, pipeOpts) {
+     if (src.listenerCount('data', ondata) === 0)
+       return;
+     // This listener has to run before the one of a newer pipe to `dest`.
+-    prependListener(dest, 'unpipe', onunpipe);
++    dest.on('unpipe', onunpipe);
+     // Unpipe when the destination finished, failed or closed in the meantime.
+     if (dest.destroyed || dest.writable === false || dest.writableFinished ||
+         dest._writableState?.reopenCount !== reopenCount) {
