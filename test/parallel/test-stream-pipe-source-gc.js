@@ -67,6 +67,17 @@ const cases = {
   },
 };
 
+// This has to be the first test, because the first pipe of a destroyed source
+// creates the registry for the cleanup.
+test('collects the first destination', async () => {
+  const ref = new WeakRef((() => {
+    const dest = new PassThrough();
+    cases.destroyed(dest);
+    return dest;
+  })());
+  await gcUntil('first destination', () => ref.deref() === undefined);
+});
+
 for (const [name, create] of Object.entries(cases)) {
   test(`collects a source that is ${name}`, async () => {
     const dest = new PassThrough({ highWaterMark: 1 }).setMaxListeners(0);
@@ -126,7 +137,14 @@ test('keeps the pipe of a source that is still referenced', async () => {
   }
 });
 
-test('keeps a source that has ended until the destination finishes', async () => {
+for (const [name, end] of Object.entries({
+  'has ended': () => {},
+  'ends after it was destroyed': (src) => {
+    src.push('a');
+    src.push(null);
+    src.destroy();
+  },
+})) test(`keeps a source that ${name} until the destination finishes`, async () => {
   let finish;
   const dest = new Writable({
     write(chunk, encoding, callback) { callback(); },
@@ -134,9 +152,12 @@ test('keeps a source that has ended until the destination finishes', async () =>
   });
   const unpiped = once(dest, 'unpipe');
   await (async () => {
-    const src = Readable.from(['a']);
+    const src = name === 'has ended' ? Readable.from(['a']) : newSource();
     src.pipe(dest);
-    await once(src, 'close');
+    await tick();
+    end(src);
+    if (!src.closed)
+      await once(src, 'close');
   })();
   for (let i = 0; i < 5; i++) {
     await tick();
@@ -147,14 +168,22 @@ test('keeps a source that has ended until the destination finishes', async () =>
   await unpiped;
 });
 
-test('keeps a source that is used again', async () => {
+// The second one is for classes that have their own `_undestroy()`.
+for (const undestroy of [
+  (src) => src._undestroy(),
+  (src) => {
+    src.destroyed = false;
+    src._readableState.closed = false;
+    src._readableState.closeEmitted = false;
+  },
+]) test('keeps a source that is used again', async () => {
   const dest = new PassThrough({ highWaterMark: 1 });
   await (async () => {
     const src = newSource();
     src.pipe(dest);
     src.destroy();
     await once(src, 'close');
-    src._undestroy();
+    undestroy(src);
     src.push('abc');
     await tick();
     assert.strictEqual(dest.writableNeedDrain, true);
@@ -172,4 +201,69 @@ test('keeps a source that is used again', async () => {
     await tick();
   assert.strictEqual(data, 'abcd');
   assert.strictEqual(dest.readableEnded, true);
+});
+
+test('does not keep old destinations of a source that is in use', async () => {
+  const src = newSource();
+  const last = new PassThrough();
+  src.pipe(last);
+  const refs = [];
+  for (let i = 0; i < 10; i++) {
+    const dest = new PassThrough();
+    src.pipe(dest);
+    if (i % 2 === 0)
+      src.unpipe(dest);
+    else
+      dest.destroy();
+    refs.push(new WeakRef(dest));
+    await tick();
+  }
+  await gcUntil('old', () => refs.filter((ref) => ref.deref()).length <= 1);
+  assert.deepStrictEqual(src._readableState.pipes, [last]);
+});
+
+test('does not keep a destination whose listeners were removed', async () => {
+  for (const next of [[], [new PassThrough()]]) {
+    const src = newSource();
+    const ref = new WeakRef((() => {
+      const dest = new PassThrough();
+      src.pipe(dest);
+      dest.removeAllListeners();
+      src.removeAllListeners();
+      for (const stream of next)
+        src.pipe(stream);
+      src.unpipe(dest);
+      return dest;
+    })());
+    await gcUntil('destination', () => ref.deref() === undefined);
+    assert.deepStrictEqual(src._readableState.pipes, next);
+  }
+});
+
+// The garbage collection can run at any time, also in the same turn as an event
+// of the destination.
+test('collects a source while the destination is in use', async () => {
+  const dest = new PassThrough({ highWaterMark: 1 });
+  const before = dest.listenerCount('unpipe');
+  await cases['destroyed while waiting for drain'](dest);
+  await tick();
+  for (let i = 0; i < 10 && dest.listenerCount('unpipe') > before; i++) {
+    const src = newSource();
+    src.pipe(dest, { end: false });
+    src.unpipe(dest);
+    dest.emit('drain');
+    globalThis.gc();
+    await tick();
+    await tick();
+  }
+  assert.strictEqual(dest.listenerCount('unpipe'), before);
+});
+
+test('removes the listeners of many sources', async () => {
+  const dest = new PassThrough().setMaxListeners(0);
+  const before = count(dest);
+  for (let i = 0; i < 1000; i++)
+    cases.destroyed(dest);
+  // The last source can still be referenced from the stack.
+  await gcUntil('listeners', () => count(dest).every((n, i) => n <= before[i] + 1));
 });

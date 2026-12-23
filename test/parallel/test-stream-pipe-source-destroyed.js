@@ -185,6 +185,32 @@ for (const others of [0, 1]) {
   }));
 }
 
+// A destination that drains while the source is closed is not waited for anymore.
+{
+  const src = new Readable({ read() {} });
+  const first = new PassThrough({ highWaterMark: 1 });
+  const second = new PassThrough({ highWaterMark: 1 });
+  src.pipe(first);
+  src.pipe(second);
+  src.push('abc');
+  setImmediate(common.mustCall(() => {
+    src.destroy();
+    src.once('close', common.mustCall(() => {
+      first.resume();
+      first.once('drain', common.mustCall(() => {
+        src._undestroy();
+        src.push('d');
+        let data = '';
+        second.on('data', (chunk) => { data += chunk; });
+        second.on('end', common.mustCall(() => {
+          assert.strictEqual(data, 'abcd');
+        }));
+        src.push(null);
+      }));
+    }));
+  }));
+}
+
 // A source that was paused stays paused.
 {
   const src = new Readable({ read() {} });
