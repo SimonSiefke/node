@@ -19,8 +19,8 @@ const loops = {
   async throw(rl) {
     try {
       for await (const line of rl) throw new Error(line);
-    } catch {
-      // Expected.
+    } catch (err) {
+      if (err.message !== 'a') throw err;
     }
   },
 };
@@ -36,5 +36,19 @@ const loops = {
     assert.strictEqual(rl.closed, true);
     assert.strictEqual(input.listenerCount('data'), 0);
     assert.strictEqual(input.listenerCount('end'), 0);
+    assert.strictEqual(input.listenerCount('error'), 0);
+  }
+
+  // The iterator is also finished if a listener throws.
+  {
+    const input = new PassThrough();
+    const rl = createInterface({ input });
+    const error = new Error('close');
+    rl.on('close', common.mustCall(() => { throw error; }));
+    const left = loops.break(rl);
+    input.write('a\n');
+    await assert.rejects(left, error);
+    assert.strictEqual(rl.listenerCount('line'), 0);
+    assert.deepStrictEqual(await rl[Symbol.asyncIterator]().next(), { value: undefined, done: true });
   }
 })().then(common.mustCall());
