@@ -1,0 +1,14 @@
+diff --git a/src/node_dir.cc b/src/node_dir.cc
+index 36c9281789f1..e3df493b6092 100644
+--- a/src/node_dir.cc
++++ b/src/node_dir.cc
+@@ -183,8 +183,7 @@ void AfterClose(uv_fs_t* req) {
+   // shutting down. The directory still has to be closed then.
+   if (req->result == UV_ECANCELED) {
+     uv_dir_t* dir = static_cast<uv_dir_t*>(req->ptr);
+-    req->ptr = nullptr;
+-    CloseDirSync(dir);
++    USE(dir);
+   }
+   if (after.Proceed())
+     req_wrap->Resolve(Undefined(req_wrap->env()->isolate()));

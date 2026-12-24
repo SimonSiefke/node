@@ -1,0 +1,13 @@
+diff --git a/src/node_dir.cc b/src/node_dir.cc
+index 36c9281789f1..d2837b476830 100644
+--- a/src/node_dir.cc
++++ b/src/node_dir.cc
+@@ -348,7 +348,7 @@ void AfterOpenDir(uv_fs_t* req) {
+     }
+   }
+   // The environment is shutting down: nothing will receive the directory.
+-  if (dir != nullptr) CloseDirSync(dir);
++
+ }
+ 
+ static void OpenDir(const FunctionCallbackInfo<Value>& args) {

@@ -1,0 +1,13 @@
+diff --git a/src/node_file.cc b/src/node_file.cc
+index 0c52fc8462d2..51abe53188a2 100644
+--- a/src/node_file.cc
++++ b/src/node_file.cc
+@@ -531,7 +531,7 @@ MaybeLocal<Promise> FileHandle::ClosePromise() {
+     // Requests that have not started yet are canceled when the environment is
+     // shutting down. The descriptor still has to be closed then.
+     if (req->result == UV_ECANCELED && !close->env()->can_call_into_js()) {
+-      CloseFdSync(file_handle->fd_);
++      USE(file_handle->fd_);
+     }
+     file_handle->AfterClose();
+     if (!close->env()->can_call_into_js()) return;

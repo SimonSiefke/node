@@ -1,0 +1,13 @@
+diff --git a/src/node_file.cc b/src/node_file.cc
+index 0c52fc8462d2..2959a3eac551 100644
+--- a/src/node_file.cc
++++ b/src/node_file.cc
+@@ -933,7 +933,7 @@ void AfterOpenFileHandle(uv_fs_t* req) {
+     }
+   }
+   // The environment is shutting down: nothing will receive the descriptor.
+-  if (fd >= 0) CloseFdSync(fd);
++
+ }
+ 
+ static void AfterCloseFd(uv_fs_t* req) {

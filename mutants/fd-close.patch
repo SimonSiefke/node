@@ -1,0 +1,13 @@
+diff --git a/src/node_file.cc b/src/node_file.cc
+index 0c52fc8462d2..b19587af777f 100644
+--- a/src/node_file.cc
++++ b/src/node_file.cc
+@@ -941,7 +941,7 @@ static void AfterCloseFd(uv_fs_t* req) {
+   // shutting down. The descriptor still has to be closed then.
+   FSReqBase* req_wrap = FSReqBase::from_req(req);
+   if (req->result == UV_ECANCELED && !req_wrap->env()->can_call_into_js()) {
+-    CloseFdSync(req_wrap->fd_to_close());
++    USE(req_wrap->fd_to_close());
+   }
+   AfterNoArgs(req);
+ }
