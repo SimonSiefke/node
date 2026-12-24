@@ -162,6 +162,22 @@ testLocked(generate, common.mustCall((source) => {
   return new PassThrough();
 }), lock(new TransformStream()).writable);
 
+// The function starts immediately and returns an iterable or a web stream.
+function readAhead(source) {
+  const iterator = readLater(source);
+  const first = iterator.next();
+  return (async function*() {
+    yield (await first).value;
+    yield* iterator;
+  })();
+}
+testLocked(generate, readAhead, lock(new TransformStream()).writable);
+testLocked(generate(), readLater, readAhead, passThrough, lock(new TransformStream()).writable);
+testLocked(generate, common.mustCall((source) => {
+  readLater(source).next().then(common.mustCall());
+  return new ReadableStream();
+}), lock(new TransformStream()).writable);
+
 // A stream in the middle is locked.
 testLocked(createSource(), lock(new TransformStream()), new PassThrough());
 testLocked(createWebSource(), lock(new TransformStream()), createWebDestination());
@@ -376,6 +392,7 @@ process.on('exit', () => {
   assert.strictEqual(finishedFunctions, 5);
   assert.deepStrictEqual(results.sort(), [
     'ERR_INVALID_STATE', 'ERR_INVALID_STATE', 'ERR_INVALID_STATE', 'ab', 'ab', 'ab', 'ab',
+    'ab', 'ab', 'ab', 'ab',
   ]);
   // A source that is already being read is canceled without a reason.
   assert.strictEqual(reasons.filter((reason) => reason === undefined).length, 1);
