@@ -168,7 +168,10 @@ class FSReqBase : public ReqWrap<uv_fs_t> {
   bool is_plain_open() const { return is_plain_open_; }
   bool with_file_types() const { return with_file_types_; }
 
+  int fd_to_close() const { return fd_to_close_; }
+
   void set_is_plain_open(bool value) { is_plain_open_ = value; }
+  void set_fd_to_close(int value) { fd_to_close_ = value; }
   void set_with_file_types(bool value) { with_file_types_ = value; }
 
   FSContinuationData* continuation_data() const {
@@ -196,6 +199,7 @@ class FSReqBase : public ReqWrap<uv_fs_t> {
   bool use_bigint_ = false;
   bool is_plain_open_ = false;
   bool with_file_types_ = false;
+  int fd_to_close_ = -1;
   const char* syscall_ = nullptr;
 
   BaseObjectPtr<BindingData> binding_data_;

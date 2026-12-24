@@ -527,7 +527,13 @@ MaybeLocal<Promise> FileHandle::ClosePromise() {
         req->fs_type, req_wrap, "result", static_cast<int>(req->result))
     BaseObjectPtr<CloseReq> close(req_wrap);
     CHECK(close);
-    close->file_handle()->AfterClose();
+    FileHandle* file_handle = close->file_handle();
+    // Requests that have not started yet are canceled when the environment is
+    // shutting down. The descriptor still has to be closed then.
+    if (req->result == UV_ECANCELED && !close->env()->can_call_into_js()) {
+      CloseFdSync(file_handle->fd_);
+    }
+    file_handle->AfterClose();
     if (!close->env()->can_call_into_js()) return;
     Isolate* isolate = close->env()->isolate();
     if (req->result < 0) {
@@ -917,12 +923,27 @@ void AfterOpenFileHandle(uv_fs_t* req) {
   FSReqAfterScope after(req_wrap, req);
   FS_ASYNC_TRACE_END1(
       req->fs_type, req_wrap, "result", static_cast<int>(req->result))
+  const int fd = static_cast<int>(req->result);
   if (after.Proceed()) {
-    FileHandle* fd = FileHandle::New(
-        req_wrap->binding_data(), static_cast<int>(req->result), {}, req->path);
-    if (fd == nullptr) return;
-    req_wrap->Resolve(fd->object());
+    FileHandle* handle =
+        FileHandle::New(req_wrap->binding_data(), fd, {}, req->path);
+    if (handle != nullptr) {
+      req_wrap->Resolve(handle->object());
+      return;
+    }
   }
+  // The environment is shutting down: nothing will receive the descriptor.
+  if (fd >= 0) CloseFdSync(fd);
+}
+
+static void AfterCloseFd(uv_fs_t* req) {
+  // Requests that have not started yet are canceled when the environment is
+  // shutting down. The descriptor still has to be closed then.
+  FSReqBase* req_wrap = FSReqBase::from_req(req);
+  if (req->result == UV_ECANCELED && !req_wrap->env()->can_call_into_js()) {
+    CloseFdSync(req_wrap->fd_to_close());
+  }
+  AfterNoArgs(req);
 }
 
 // Delivers the result of mkstemp(): [path, fd], or [path, FileHandle].
@@ -949,7 +970,7 @@ static void AfterMkstempImpl(uv_fs_t* req, bool as_file_handle) {
         });
   }
   // The environment is shutting down: nothing will receive the descriptor.
-  if (fd >= 0) CloseMkstempFd(fd);
+  if (fd >= 0) CloseFdSync(fd);
 }
 
 static void AfterMkstemp(uv_fs_t* req) {
@@ -1113,8 +1134,15 @@ void Close(const FunctionCallbackInfo<Value>& args) {
   FSReqBase* req_wrap_async = GetAsyncReqWrap(args, 1);
   if (req_wrap_async != nullptr) {  // close(fd, req)
     FS_ASYNC_TRACE_BEGIN0(UV_FS_CLOSE, req_wrap_async)
-    AsyncCall(
-        env, req_wrap_async, args, "close", UTF8, AfterNoArgs, uv_fs_close, fd);
+    req_wrap_async->set_fd_to_close(fd);
+    AsyncCall(env,
+              req_wrap_async,
+              args,
+              "close",
+              UTF8,
+              AfterCloseFd,
+              uv_fs_close,
+              fd);
   } else {  // close(fd)
     FSReqWrapSync req_wrap_sync("close");
     FS_SYNC_TRACE_BEGIN(close);
