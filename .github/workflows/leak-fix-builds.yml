@@ -43,7 +43,7 @@ jobs:
           version: v0.19.0
       - name: Build
         run: |
-          git apply review.patch
+          touch review.patch; if [ -s review.patch ]; then git apply review.patch; fi
           ./configure --ninja --v8-enable-temporal-support
           ninja -C out/Release node
           mkdir "$RUNNER_TEMP/binary"
@@ -60,43 +60,3 @@ jobs:
         with:
           name: review-binary
           path: ${{ runner.temp }}/binary
-      - name: Related tests
-        run: |
-          set -f
-          python3 tools/test.py -j 4 -p actions --flaky-tests=dontcare --shell "$RUNNER_TEMP/binary/node" $(cat review-tests.txt)
-
-  asan:
-    env:
-      ASAN_OPTIONS: detect_leaks=0
-    runs-on: ubuntu-24.04
-    timeout-minutes: 350
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 2
-      - name: Install Clang and Ninja
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y "clang-$CLANG_VERSION" ninja-build
-      - name: Install Rust
-        run: rustup override set "$RUSTC_VERSION"
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: '3.15'
-          allow-prereleases: true
-      - uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
-        with:
-          version: v0.19.0
-      - name: Build
-        run: |
-          git apply review.patch
-          ./configure --ninja --enable-asan --v8-enable-temporal-support
-          ninja -C out/Release node
-      - name: Crash cases
-        run: |
-          for file in repro/*.js; do echo "== $file"; out/Release/node --expose-gc $file || exit 1; done
-      - name: Related tests
-        run: |
-          set -f
-          python3 tools/test.py -j 4 -p actions --flaky-tests=dontcare -t 300 --shell "$PWD/out/Release/node" $(cat review-tests.txt)

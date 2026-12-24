@@ -1,0 +1,235 @@
+diff --git a/src/node_dir.cc b/src/node_dir.cc
+index 957444eea331..f92519d3bcc3 100644
+--- a/src/node_dir.cc
++++ b/src/node_dir.cc
+@@ -168,11 +168,24 @@ inline void DirHandle::GCClose() {
+   }, CallbackFlags::kUnrefed);
+ }
+ 
++static void CloseDirSync(uv_dir_t* dir) {
++  uv_fs_t req;
++  uv_fs_closedir(nullptr, &req, dir, nullptr);
++  uv_fs_req_cleanup(&req);
++}
++
+ void AfterClose(uv_fs_t* req) {
+   FSReqBase* req_wrap = FSReqBase::from_req(req);
+   FSReqAfterScope after(req_wrap, req);
+   FS_DIR_ASYNC_TRACE_END1(
+       req->fs_type, req_wrap, "result", static_cast<int>(req->result))
++  // Requests that have not started yet are canceled when the environment is
++  // shutting down. The directory still has to be closed then.
++  if (req->result == UV_ECANCELED) {
++    uv_dir_t* dir = static_cast<uv_dir_t*>(req->ptr);
++    req->ptr = nullptr;
++    CloseDirSync(dir);
++  }
+   if (after.Proceed())
+     req_wrap->Resolve(Undefined(req_wrap->env()->isolate()));
+ }
+@@ -326,16 +339,17 @@ void AfterOpenDir(uv_fs_t* req) {
+   FSReqAfterScope after(req_wrap, req);
+   FS_DIR_ASYNC_TRACE_END1(
+       req->fs_type, req_wrap, "result", static_cast<int>(req->result))
+-  if (!after.Proceed()) {
+-    return;
++  uv_dir_t* dir =
++      req->result < 0 ? nullptr : static_cast<uv_dir_t*>(req->ptr);
++  if (after.Proceed()) {
++    DirHandle* handle = DirHandle::New(req_wrap->env(), dir);
++    if (handle != nullptr) {
++      req_wrap->Resolve(handle->object().As<Value>());
++      return;
++    }
+   }
+-
+-  Environment* env = req_wrap->env();
+-
+-  uv_dir_t* dir = static_cast<uv_dir_t*>(req->ptr);
+-  DirHandle* handle = DirHandle::New(env, dir);
+-
+-  req_wrap->Resolve(handle->object().As<Value>());
++  // The environment is shutting down: nothing will receive the directory.
++  if (dir != nullptr) CloseDirSync(dir);
+ }
+ 
+ static void OpenDir(const FunctionCallbackInfo<Value>& args) {
+diff --git a/src/node_file-inl.h b/src/node_file-inl.h
+index 72a07dbd32bb..4a787526ec6c 100644
+--- a/src/node_file-inl.h
++++ b/src/node_file-inl.h
+@@ -440,8 +440,9 @@ void ResolveOrReject(FSReqBase* req_wrap, Fn&& produce) {
+   }
+ }
+ 
+-// Closes a file created by mkstemp() whose descriptor cannot be handed to JS.
+-inline void CloseMkstempFd(int fd) {
++// Closes a descriptor that cannot be handed to JS, or whose asynchronous close
++// was canceled.
++inline void CloseFdSync(int fd) {
+   uv_fs_t close_req;
+   uv_fs_close(nullptr, &close_req, fd, nullptr);
+   uv_fs_req_cleanup(&close_req);
+@@ -472,7 +473,7 @@ v8::MaybeLocal<v8::Value> MkstempResult(v8::Isolate* isolate,
+   v8::Local<v8::Value> path;
+   v8::Local<v8::Value> file;
+   if (!encode_path().ToLocal(&path) || !make_file().ToLocal(&file)) {
+-    CloseMkstempFd(fd);
++    CloseFdSync(fd);
+     return {};
+   }
+   v8::Local<v8::Value> result[] = {path, file};
+diff --git a/src/node_file.cc b/src/node_file.cc
+index 385b526be286..417fc73850f5 100644
+--- a/src/node_file.cc
++++ b/src/node_file.cc
+@@ -527,7 +527,11 @@ MaybeLocal<Promise> FileHandle::ClosePromise() {
+         req->fs_type, req_wrap, "result", static_cast<int>(req->result))
+     BaseObjectPtr<CloseReq> close(req_wrap);
+     CHECK(close);
+-    close->file_handle()->AfterClose();
++    FileHandle* file_handle = close->file_handle();
++    // Requests that have not started yet are canceled when the environment is
++    // shutting down. The descriptor still has to be closed then.
++    if (req->result == UV_ECANCELED) CloseFdSync(file_handle->fd_);
++    file_handle->AfterClose();
+     if (!close->env()->can_call_into_js()) return;
+     Isolate* isolate = close->env()->isolate();
+     if (req->result < 0) {
+@@ -917,12 +921,26 @@ void AfterOpenFileHandle(uv_fs_t* req) {
+   FSReqAfterScope after(req_wrap, req);
+   FS_ASYNC_TRACE_END1(
+       req->fs_type, req_wrap, "result", static_cast<int>(req->result))
++  const int fd = static_cast<int>(req->result);
+   if (after.Proceed()) {
+-    FileHandle* fd = FileHandle::New(
+-        req_wrap->binding_data(), static_cast<int>(req->result), {}, req->path);
+-    if (fd == nullptr) return;
+-    req_wrap->Resolve(fd->object());
++    FileHandle* handle =
++        FileHandle::New(req_wrap->binding_data(), fd, {}, req->path);
++    if (handle != nullptr) {
++      req_wrap->Resolve(handle->object());
++      return;
++    }
++  }
++  // The environment is shutting down: nothing will receive the descriptor.
++  if (fd >= 0) CloseFdSync(fd);
++}
++
++static void AfterCloseFd(uv_fs_t* req) {
++  // Requests that have not started yet are canceled when the environment is
++  // shutting down. The descriptor still has to be closed then.
++  if (req->result == UV_ECANCELED) {
++    CloseFdSync(FSReqBase::from_req(req)->fd_to_close());
+   }
++  AfterNoArgs(req);
+ }
+ 
+ // Delivers the result of mkstemp(): [path, fd], or [path, FileHandle].
+@@ -949,7 +967,7 @@ static void AfterMkstempImpl(uv_fs_t* req, bool as_file_handle) {
+         });
+   }
+   // The environment is shutting down: nothing will receive the descriptor.
+-  if (fd >= 0) CloseMkstempFd(fd);
++  if (fd >= 0) CloseFdSync(fd);
+ }
+ 
+ static void AfterMkstemp(uv_fs_t* req) {
+@@ -1113,8 +1131,15 @@ void Close(const FunctionCallbackInfo<Value>& args) {
+   FSReqBase* req_wrap_async = GetAsyncReqWrap(args, 1);
+   if (req_wrap_async != nullptr) {  // close(fd, req)
+     FS_ASYNC_TRACE_BEGIN0(UV_FS_CLOSE, req_wrap_async)
+-    AsyncCall(
+-        env, req_wrap_async, args, "close", UTF8, AfterNoArgs, uv_fs_close, fd);
++    req_wrap_async->set_fd_to_close(fd);
++    AsyncCall(env,
++              req_wrap_async,
++              args,
++              "close",
++              UTF8,
++              AfterCloseFd,
++              uv_fs_close,
++              fd);
+   } else {  // close(fd)
+     FSReqWrapSync req_wrap_sync("close");
+     FS_SYNC_TRACE_BEGIN(close);
+diff --git a/src/node_file.h b/src/node_file.h
+index 2db9912eff73..412c67b1a609 100644
+--- a/src/node_file.h
++++ b/src/node_file.h
+@@ -168,7 +168,10 @@ class FSReqBase : public ReqWrap<uv_fs_t> {
+   bool is_plain_open() const { return is_plain_open_; }
+   bool with_file_types() const { return with_file_types_; }
+ 
++  int fd_to_close() const { return fd_to_close_; }
++
+   void set_is_plain_open(bool value) { is_plain_open_ = value; }
++  void set_fd_to_close(int value) { fd_to_close_ = value; }
+   void set_with_file_types(bool value) { with_file_types_ = value; }
+ 
+   FSContinuationData* continuation_data() const {
+@@ -196,6 +199,7 @@ class FSReqBase : public ReqWrap<uv_fs_t> {
+   bool use_bigint_ = false;
+   bool is_plain_open_ = false;
+   bool with_file_types_ = false;
++  int fd_to_close_ = -1;
+   const char* syscall_ = nullptr;
+ 
+   BaseObjectPtr<BindingData> binding_data_;
+diff --git a/test/parallel/test-worker-fs-close-on-terminate.js b/test/parallel/test-worker-fs-close-on-terminate.js
+new file mode 100644
+index 000000000000..c8a0ce02087e
+--- /dev/null
++++ b/test/parallel/test-worker-fs-close-on-terminate.js
+@@ -0,0 +1,50 @@
++'use strict';
++
++// Files and directories must be closed if a worker is terminated while they
++// are being opened or closed.
++
++const common = require('../common');
++if (!common.isLinux) common.skip('counts descriptors through /proc/self/fd');
++
++const assert = require('assert');
++const fs = require('fs');
++const { once } = require('events');
++const { Worker } = require('worker_threads');
++
++const file = JSON.stringify(__filename);
++const directory = JSON.stringify(__dirname);
++
++const operations = {
++  'fs.open and fs.close': `
++    const run = () => fs.open(${file}, (err, fd) => fs.close(fd, run));`,
++  'fs.promises.open': `
++    const run = () => fs.promises.open(${file}).then(() => {});`,
++  'FileHandle close': `
++    const run = async () => {
++      while (true) await (await fs.promises.open(${file})).close();
++    };`,
++  'fs.opendir': `
++    const run = () => fs.opendir(${directory}, () => {});`,
++  'Dir close': `
++    const run = () => fs.opendir(${directory}, (err, dir) => dir.close(run));`,
++};
++
++const countFds = () => fs.readdirSync('/proc/self/fd').length;
++
++(async () => {
++  for (const [name, source] of Object.entries(operations)) {
++    const before = countFds();
++    for (let i = 0; i < 5; i++) {
++      const worker = new Worker(`
++        const fs = require('fs');
++        const { parentPort } = require('worker_threads');
++        ${source}
++        for (let i = 0; i < 64; i++) run();
++        setTimeout(() => parentPort.postMessage('started'), 1);
++      `, { eval: true });
++      await once(worker, 'message');
++      await worker.terminate();
++    }
++    assert.strictEqual(countFds(), before, name);
++  }
++})().then(common.mustCall());

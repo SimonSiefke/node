@@ -1,0 +1,45 @@
+diff --git a/src/node_messaging.cc b/src/node_messaging.cc
+index c412659ed12a..c22b72ddc94b 100644
+--- a/src/node_messaging.cc
++++ b/src/node_messaging.cc
+@@ -1204,8 +1204,11 @@ void MessagePort::MoveToContext(const FunctionCallbackInfo<Value>& args) {
+   }
+ 
+   std::unique_ptr<MessagePortData> data;
+-  if (!port->IsDetached())
++  if (!port->IsDetached()) {
++    // The original port can not be used anymore.
++    port->Close();
+     data = port->Detach();
++  }
+ 
+   Context::Scope context_scope(context_wrapper->context());
+   MessagePort* target =
+diff --git a/test/parallel/test-worker-message-port-move-close.js b/test/parallel/test-worker-message-port-move-close.js
+new file mode 100644
+index 000000000000..2f1e1dffadcd
+--- /dev/null
++++ b/test/parallel/test-worker-message-port-move-close.js
+@@ -0,0 +1,22 @@
++'use strict';
++
++// The original port must be closed when it is moved to another context.
++
++const common = require('../common');
++const assert = require('assert');
++const vm = require('vm');
++const { MessageChannel, moveMessagePortToContext } = require('worker_threads');
++
++const { port1, port2 } = new MessageChannel();
++port1.on('close', common.mustCall());
++port2.on('close', common.mustCall());
++// Keep the process alive until port2 is closed as well.
++port2.ref();
++
++const moved = moveMessagePortToContext(port1, vm.createContext());
++moved.onmessage = common.mustCall(({ data }) => {
++  assert.strictEqual(data, 'message');
++  moved.close();
++});
++moved.start();
++port2.postMessage('message');
