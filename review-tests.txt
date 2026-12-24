@@ -1,1 +1,1 @@
-parallel/test-sqlite* sequential/test-sqlite*
+parallel/test-worker*
