@@ -530,7 +530,9 @@ MaybeLocal<Promise> FileHandle::ClosePromise() {
     FileHandle* file_handle = close->file_handle();
     // Requests that have not started yet are canceled when the environment is
     // shutting down. The descriptor still has to be closed then.
-    if (req->result == UV_ECANCELED) CloseFdSync(file_handle->fd_);
+    if (req->result == UV_ECANCELED && !close->env()->can_call_into_js()) {
+      CloseFdSync(file_handle->fd_);
+    }
     file_handle->AfterClose();
     if (!close->env()->can_call_into_js()) return;
     Isolate* isolate = close->env()->isolate();
@@ -937,8 +939,9 @@ void AfterOpenFileHandle(uv_fs_t* req) {
 static void AfterCloseFd(uv_fs_t* req) {
   // Requests that have not started yet are canceled when the environment is
   // shutting down. The descriptor still has to be closed then.
-  if (req->result == UV_ECANCELED) {
-    CloseFdSync(FSReqBase::from_req(req)->fd_to_close());
+  FSReqBase* req_wrap = FSReqBase::from_req(req);
+  if (req->result == UV_ECANCELED && !req_wrap->env()->can_call_into_js()) {
+    CloseFdSync(req_wrap->fd_to_close());
   }
   AfterNoArgs(req);
 }

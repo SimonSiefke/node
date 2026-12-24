@@ -339,8 +339,7 @@ void AfterOpenDir(uv_fs_t* req) {
   FSReqAfterScope after(req_wrap, req);
   FS_DIR_ASYNC_TRACE_END1(
       req->fs_type, req_wrap, "result", static_cast<int>(req->result))
-  uv_dir_t* dir =
-      req->result < 0 ? nullptr : static_cast<uv_dir_t*>(req->ptr);
+  uv_dir_t* dir = req->result < 0 ? nullptr : static_cast<uv_dir_t*>(req->ptr);
   if (after.Proceed()) {
     DirHandle* handle = DirHandle::New(req_wrap->env(), dir);
     if (handle != nullptr) {
