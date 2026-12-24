@@ -12,6 +12,7 @@ const { setTimeout } = require('timers/promises');
 // Errors that are thrown in the hooks of web streams are not reported.
 const reasons = [];
 const unexpected = [];
+const results = [];
 let finishedFunctions = 0;
 const isLockedError = { code: 'ERR_INVALID_STATE' };
 
@@ -48,6 +49,36 @@ function createWebDestination() {
 
 async function* passThrough(source) {
   yield* source;
+}
+
+async function* generate() {
+  yield* ['a', 'b'];
+}
+
+function createFiniteWebSource() {
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue('a');
+      controller.enqueue('b');
+      controller.close();
+    },
+  });
+}
+
+// Reads all chunks before it returns some, like a function that writes a file.
+async function* readLater(source) {
+  await setTimeout(1);
+  const chunks = [];
+  try {
+    for await (const chunk of source) {
+      chunks.push(chunk);
+    }
+    results.push(chunks.join(''));
+  } catch (err) {
+    results.push(err.code);
+    throw err;
+  }
+  yield* chunks;
 }
 
 function testLocked(...streams) {
@@ -105,6 +136,32 @@ testLocked(createSource(), (source) => source.compose(passThrough), lock(new Tra
   }));
 }
 
+// It is also closed if it is passed to a function that has not started.
+{
+  const emitter = new EventEmitter();
+  pipeline(on(emitter, 'data'), passThrough, passThrough, lock(new TransformStream()).writable,
+           common.mustCall((err) => {
+             assert.throws(() => { throw err; }, isLockedError);
+             assert.strictEqual(emitter.listenerCount('data'), 0);
+           }));
+}
+
+// A function before the locked stream gets an error or all chunks, but never a
+// normal end without them.
+testLocked(createFiniteWebSource(), readLater, new TransformStream(), lock(new TransformStream()).writable);
+testLocked(createSource(), new TransformStream(), readLater, new PassThrough(),
+           lock(new TransformStream()).writable);
+testLocked(generate, readLater, new PassThrough(), lock(new TransformStream()).writable);
+testLocked(generate(), readLater, new TransformStream(), lock(new TransformStream()).writable);
+testLocked(generate, passThrough, readLater, passThrough, new PassThrough(),
+           lock(new TransformStream()).writable);
+
+// The function starts immediately and returns a stream.
+testLocked(generate, common.mustCall((source) => {
+  readLater(source).next().then(common.mustCall());
+  return new PassThrough();
+}), lock(new TransformStream()).writable);
+
 // A stream in the middle is locked.
 testLocked(createSource(), lock(new TransformStream()), new PassThrough());
 testLocked(createWebSource(), lock(new TransformStream()), createWebDestination());
@@ -129,6 +186,11 @@ for (const stages of [[], [new TransformStream()]]) {
     finishedFunctions++;
   }));
 }
+
+testLocked(createSource(), lock(new TransformStream()), passThrough, common.mustCall(async (source) => {
+  await assert.rejects(readLater(source).next(), isLockedError);
+  finishedFunctions++;
+}));
 
 // A Node.js stream that a later function returns is destroyed.
 {
@@ -311,7 +373,10 @@ pipeline(createSource(), new TransformStream().readable, new PassThrough(), comm
 
 process.on('exit', () => {
   assert.deepStrictEqual(unexpected, []);
-  assert.strictEqual(finishedFunctions, 4);
+  assert.strictEqual(finishedFunctions, 5);
+  assert.deepStrictEqual(results.sort(), [
+    'ERR_INVALID_STATE', 'ERR_INVALID_STATE', 'ERR_INVALID_STATE', 'ab', 'ab', 'ab', 'ab',
+  ]);
   // A source that is already being read is canceled without a reason.
   assert.strictEqual(reasons.filter((reason) => reason === undefined).length, 1);
   assert.strictEqual(reasons.filter((reason) => reason?.code === 'ERR_INVALID_STATE').length, 10);
