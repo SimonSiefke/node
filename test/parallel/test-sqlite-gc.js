@@ -106,8 +106,8 @@ for (const query of [
   });
 }
 
-// SQLite releases a replaced module when the last statement that uses it is
-// finalized, which can happen during a garbage collection.
+// SQLite releases a replaced module when it isn't used anymore. This can happen
+// during a garbage collection, or while SQLite runs a statement.
 function createModule(db, value) {
   function* rows() { yield [db ? value : 0]; }
   db.createModule('m', { columns: [{ name: 'a', type: 'INTEGER' }], rows });
@@ -122,11 +122,8 @@ test('collects replaced modules that were used by a statement', async () => {
     assert.strictEqual(db.prepare('SELECT a FROM m').get().a, i);
   }
   createModule(db, 10);
-  await gcUntil('replaced modules', () => {
-    // The old modules are released by the next statement.
-    db.prepare('SELECT a FROM m').get();
-    return refs.filter((ref) => ref.deref()).length <= 1;
-  });
+  assert.strictEqual(db.prepare('SELECT a FROM m').get().a, 10);
+  await gcUntil('replaced modules', () => refs.filter((ref) => ref.deref()).length <= 1);
   assert.strictEqual(db.prepare('SELECT a FROM m').get().a, 10);
 });
 
@@ -172,6 +169,8 @@ for (const method of ['close', 'deserialize']) {
           yield [1];
           yield [2];
         } finally {
+          // The first one collects the iterator, the second one the statement.
+          globalThis.gc();
           globalThis.gc();
           closed++;
         }

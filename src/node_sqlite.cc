@@ -462,6 +462,8 @@ OwnedValue::~OwnedValue() {
     return;
   }
   Isolate* isolate = owner->env()->isolate();
+  // The value stays on the owner when execution is terminating.
+  if (isolate->IsExecutionTerminating()) return;
   HandleScope handle_scope(isolate);
   Local<Value> values = owner->object()->GetInternalField(field_).As<Value>();
   USE(values.As<Object>()->DeletePrivate(owner->env()->context(),
@@ -1635,9 +1637,7 @@ void VirtualTableModule::xDestroyModule(void* pAux) {
   std::unique_ptr<VirtualTableModule> mod(
       static_cast<VirtualTableModule*>(pAux));
   Database* db = mod->db_.get();
-  if (db != nullptr && db->IsInDestructor()) {
-    db->released_modules_.push_back(std::move(mod));
-  }
+  if (db != nullptr) db->ReleaseModule(std::move(mod));
 }
 
 Database::Database(Environment* env,
@@ -1931,6 +1931,19 @@ void Database::FinalizeStatements() {
     statements_.erase(it);
     stmt->Finalize();
   }
+}
+
+void Database::ReleaseModule(std::unique_ptr<VirtualTableModule> mod) {
+  released_modules_.push_back(std::move(mod));
+  // The handle is empty when this database is being garbage collected. The
+  // modules are deleted together with it then.
+  if (released_modules_.size() > 1 || persistent().IsEmpty()) return;
+  env()->SetImmediate(
+      [weak = BaseObjectWeakPtr<Database>(this)](Environment* env) {
+        BaseObjectPtr<Database> db(weak.get());
+        if (db) db->DeleteReleasedModules();
+      },
+      CallbackFlags::kUnrefed);
 }
 
 void Database::DeleteReleasedModules() {
@@ -4890,7 +4903,6 @@ Local<FunctionTemplate> Statement::GetConstructorTemplate(Environment* env) {
 BaseObjectPtr<Statement> Statement::Create(Environment* env,
                                            BaseObjectPtr<Database> db,
                                            StatementPtr stmt) {
-  db->DeleteReleasedModules();
   Local<Object> obj;
   if (!GetConstructorTemplate(env)
            ->InstanceTemplate()

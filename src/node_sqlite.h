@@ -309,7 +309,10 @@ class Database : public BaseObject {
                            void* p,
                            void* x);
   void FinalizeStatements();
-  // Deletes the modules that SQLite released during a garbage collection.
+  // SQLite can release a replaced module during a garbage collection, or while
+  // it runs a statement. Deleting the module uses the JavaScript heap, so it is
+  // deleted later.
+  void ReleaseModule(std::unique_ptr<VirtualTableModule> mod);
   void DeleteReleasedModules();
   void RemoveBackup(BackupJob* backup);
   void AddBackup(BackupJob* backup);
@@ -413,9 +416,6 @@ class Database : public BaseObject {
   std::set<BackupJob*> backups_;
   std::unordered_set<Session*> sessions_;
   std::unordered_set<Statement*> statements_;
-  // SQLite releases a replaced module together with the last statement that
-  // uses it. When that happens in a destructor, the module is kept here until
-  // the JavaScript heap can be used again.
   std::vector<std::unique_ptr<VirtualTableModule>> released_modules_;
   // Weak ref: BindingData is the sole owner of Channels, so a strong ref here
   // would outlive the binding that backs it during environment cleanup.
