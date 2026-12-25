@@ -195,6 +195,7 @@ class StatementExecutionHelper {
 };
 
 class Database;
+class VirtualTableModule;
 
 class BindingData : public BaseObject {
  public:
@@ -216,11 +217,41 @@ class BindingData : public BaseObject {
   static void RegisterExternalReferences(ExternalReferenceRegistry* registry);
 };
 
+// Keeps a JavaScript value alive for as long as the JavaScript object of
+// `owner` is alive, or until this object is destroyed. A strong handle would
+// also keep `owner` alive when the value can reach it, for example a
+// user-defined function that uses its own database. The value is stored on the
+// object of `owner` instead, in the internal field `field`, where the garbage
+// collector can see the whole cycle.
+//
+// Destroying this object changes the object of `owner`. This is not allowed
+// during a garbage collection, except when `owner` itself is being collected.
+class OwnedValue {
+ public:
+  OwnedValue() = default;
+  OwnedValue(BaseObject* owner, int field, v8::Local<v8::Value> value);
+  ~OwnedValue();
+  OwnedValue(const OwnedValue&) = delete;
+  OwnedValue& operator=(const OwnedValue&) = delete;
+
+  bool IsEmpty() const { return value_.IsEmpty(); }
+  v8::Local<v8::Value> Get(v8::Isolate* isolate) const {
+    return value_.Get(isolate);
+  }
+
+ private:
+  BaseObjectWeakPtr<BaseObject> owner_;
+  int field_ = 0;
+  v8::Global<v8::Private> key_;
+  v8::Global<v8::Value> value_;
+};
+
 class Database : public BaseObject {
  public:
   enum InternalFields {
     kAuthorizerCallback = BaseObject::kInternalFieldCount,
     kLimitsObject,
+    kOwnedValues,
     kInternalFieldCount
   };
 
@@ -266,6 +297,11 @@ class Database : public BaseObject {
                            void* p,
                            void* x);
   void FinalizeStatements();
+  // SQLite can release a replaced module during a garbage collection, or while
+  // it runs a statement. Deleting the module uses the JavaScript heap, so it is
+  // deleted later.
+  void ReleaseModule(std::unique_ptr<VirtualTableModule> mod);
+  void DeleteReleasedModules();
   void RemoveBackup(BackupJob* backup);
   void AddBackup(BackupJob* backup);
   void FinalizeBackups();
@@ -368,6 +404,7 @@ class Database : public BaseObject {
   std::set<BackupJob*> backups_;
   std::unordered_set<Session*> sessions_;
   std::unordered_set<Statement*> statements_;
+  std::vector<std::unique_ptr<VirtualTableModule>> released_modules_;
   // Weak ref: BindingData is the sole owner of Channels, so a strong ref here
   // would outlive the binding that backs it during environment cleanup.
   BaseObjectWeakPtr<diagnostics_channel::Channel> trace_channel_;
@@ -383,6 +420,11 @@ class Database : public BaseObject {
 
 class Statement : public BaseObject {
  public:
+  enum InternalFields {
+    kDatabaseObject = BaseObject::kInternalFieldCount,
+    kInternalFieldCount
+  };
+
   Statement(Environment* env,
             v8::Local<v8::Object> object,
             BaseObjectPtr<Database> db,
@@ -427,7 +469,8 @@ class Statement : public BaseObject {
  private:
   ~Statement() override;
   void Close();
-  BaseObjectPtr<Database> db_;
+  // The database is kept alive by kDatabaseObject.
+  BaseObjectWeakPtr<Database> db_;
   StatementPtr statement_;
   bool return_arrays_ = false;
   bool use_big_ints_;
@@ -452,6 +495,11 @@ class Statement : public BaseObject {
 
 class StatementIterator : public BaseObject {
  public:
+  enum InternalFields {
+    kStatementObject = BaseObject::kInternalFieldCount,
+    kInternalFieldCount
+  };
+
   StatementIterator(Environment* env,
                     v8::Local<v8::Object> object,
                     BaseObjectPtr<Statement> stmt);
@@ -468,7 +516,8 @@ class StatementIterator : public BaseObject {
 
  private:
   ~StatementIterator() override;
-  BaseObjectPtr<Statement> stmt_;
+  // The statement is kept alive by kStatementObject.
+  BaseObjectWeakPtr<Statement> stmt_;
   bool done_;
   uint64_t statement_reset_generation_;
 };
@@ -477,6 +526,11 @@ using Sqlite3ChangesetGenFunc = int (*)(sqlite3_session*, int*, void**);
 
 class Session : public BaseObject {
  public:
+  enum InternalFields {
+    kDatabaseObject = BaseObject::kInternalFieldCount,
+    kInternalFieldCount
+  };
+
   Session(Environment* env,
           v8::Local<v8::Object> object,
           BaseObjectPtr<Database> database,
@@ -499,7 +553,8 @@ class Session : public BaseObject {
  private:
   void Delete();
   SessionPtr session_;
-  BaseObjectPtr<Database> database_;  // The Parent Database
+  // The parent database, which is kept alive by kDatabaseObject.
+  BaseObjectWeakPtr<Database> database_;
   bool is_generating_changeset_ = false;
 
   friend class Database;
@@ -509,6 +564,7 @@ class SQLTagStore : public BaseObject {
  public:
   enum InternalFields {
     kDatabaseObject = BaseObject::kInternalFieldCount,
+    kOwnedValues,
     kInternalFieldCount
   };
 
@@ -549,7 +605,13 @@ class SQLTagStore : public BaseObject {
       const v8::FunctionCallbackInfo<v8::Value>& args,
       BaseObjectPtr<Statement>* out);
   BaseObjectWeakPtr<Database> database_;
-  LRUCache<std::string, BaseObjectPtr<Statement>> sql_tags_;
+  struct CachedStatement {
+    CachedStatement(SQLTagStore* store, Statement* statement)
+        : stmt(statement), object(store, kOwnedValues, statement->object()) {}
+    BaseObjectWeakPtr<Statement> stmt;
+    OwnedValue object;
+  };
+  LRUCache<std::string, std::shared_ptr<CachedStatement>> sql_tags_;
   friend class StatementExecutionHelper;
 };
 
@@ -640,8 +702,8 @@ class UserDefinedFunction {
 
  private:
   Environment* env_;
-  v8::Global<v8::Function> fn_;
   BaseObjectWeakPtr<Database> db_;
+  OwnedValue fn_;
   bool use_bigint_args_;
 };
 
@@ -754,7 +816,7 @@ class VirtualTableModule {
 
   Environment* env_;
   BaseObjectWeakPtr<Database> db_;
-  v8::Global<v8::Function> rows_fn_;
+  OwnedValue rows_fn_;
   std::string schema_sql_;
   int num_columns_;
   std::vector<int> hidden_col_indices_;

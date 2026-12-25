@@ -63,6 +63,7 @@ using v8::Null;
 using v8::Number;
 using v8::Object;
 using v8::ObjectTemplate;
+using v8::Private;
 using v8::Promise;
 using v8::PropertyCallbackInfo;
 using v8::PropertyHandlerFlags;
@@ -425,6 +426,50 @@ inline MaybeLocal<Value> NullableSQLiteStringToValue(Isolate* isolate,
       .As<Value>();
 }
 
+OwnedValue::OwnedValue(BaseObject* owner, int field, Local<Value> value) {
+  if (value.IsEmpty()) return;
+  Environment* env = owner->env();
+  Isolate* isolate = env->isolate();
+  value_.Reset(isolate, value);
+  // Primitives cannot reach the owner, so a strong handle is fine for them.
+  if (!value->IsObject()) return;
+
+  Local<Object> values;
+  Local<Value> field_value =
+      owner->object()->GetInternalField(field).As<Value>();
+  if (field_value->IsObject()) {
+    values = field_value.As<Object>();
+  } else {
+    values = Object::New(isolate, Null(isolate), nullptr, nullptr, 0);
+    owner->object()->SetInternalField(field, values);
+  }
+  Local<Private> key = Private::New(isolate);
+  // This only fails when execution is terminating. Keep the strong handle then.
+  if (values->SetPrivate(env->context(), key, value).IsNothing()) return;
+  owner_ = BaseObjectWeakPtr<BaseObject>(owner);
+  field_ = field;
+  key_.Reset(isolate, key);
+  value_.SetWeak();
+}
+
+OwnedValue::~OwnedValue() {
+  BaseObject* owner = owner_.get();
+  // The handle of the owner is empty when the owner is being garbage collected.
+  // The JavaScript heap must not be used then, and the value is going away
+  // together with the owner anyway.
+  if (owner == nullptr || owner->persistent().IsEmpty() ||
+      !owner->env()->can_call_into_js()) {
+    return;
+  }
+  Isolate* isolate = owner->env()->isolate();
+  // The value stays on the owner when execution is terminating.
+  if (isolate->IsExecutionTerminating()) return;
+  HandleScope handle_scope(isolate);
+  Local<Value> values = owner->object()->GetInternalField(field_).As<Value>();
+  USE(values.As<Object>()->DeletePrivate(owner->env()->context(),
+                                         key_.Get(isolate)));
+}
+
 class CustomAggregate {
  public:
   explicit CustomAggregate(Environment* env,
@@ -437,10 +482,10 @@ class CustomAggregate {
       : env_(env),
         db_(std::move(db)),
         use_bigint_args_(use_bigint_args),
-        start_(env->isolate(), start),
-        step_fn_(env->isolate(), step_fn),
-        inverse_fn_(env->isolate(), inverse_fn),
-        result_fn_(env->isolate(), result_fn) {
+        start_(db_.get(), Database::kOwnedValues, start),
+        step_fn_(db_.get(), Database::kOwnedValues, step_fn),
+        inverse_fn_(db_.get(), Database::kOwnedValues, inverse_fn),
+        result_fn_(db_.get(), Database::kOwnedValues, result_fn) {
     db_->user_defined_functions_.insert(this);
   }
 
@@ -474,7 +519,7 @@ class CustomAggregate {
   static inline void xStepBase(sqlite3_context* ctx,
                                int argc,
                                sqlite3_value** argv,
-                               Global<Function> CustomAggregate::*mptr) {
+                               OwnedValue CustomAggregate::* mptr) {
     CustomAggregate* self =
         static_cast<CustomAggregate*>(sqlite3_user_data(ctx));
     CallbackDepthGuard guard(self->db_.get());
@@ -517,6 +562,7 @@ class CustomAggregate {
     Local<Value> ret;
     if (!(self->*mptr)
              .Get(isolate)
+             .As<Function>()
              ->Call(env->context(), recv, argc + 1, js_argv.data())
              .ToLocal(&ret)) {
       self->db_->SetIgnoreNextSQLiteError(true);
@@ -535,6 +581,12 @@ class CustomAggregate {
   static inline void xValueBase(sqlite3_context* ctx, bool is_final) {
     CustomAggregate* self =
         static_cast<CustomAggregate*>(sqlite3_user_data(ctx));
+    // SQLite finishes the aggregates of an unfinished query when its statement
+    // is finalized. JavaScript cannot run when that happens in a destructor.
+    if (!self->db_ || self->db_->IsInDestructor()) {
+      if (is_final) DestroyAggregateData(ctx);
+      return;
+    }
     CallbackDepthGuard guard(self->db_.get());
     Environment* env = self->env_;
     Isolate* isolate = env->isolate();
@@ -553,8 +605,7 @@ class CustomAggregate {
 
     Local<Value> result;
     if (!self->result_fn_.IsEmpty()) {
-      Local<Function> fn =
-          Local<Function>::New(env->isolate(), self->result_fn_);
+      Local<Function> fn = self->result_fn_.Get(isolate).As<Function>();
       Local<Value> js_arg[] = {Local<Value>::New(isolate, agg->value)};
 
       if (!fn->Call(env->context(), Null(isolate), 1, js_arg)
@@ -579,10 +630,9 @@ class CustomAggregate {
   }
 
   static void DestroyAggregateData(sqlite3_context* ctx) {
-    aggregate_data* agg = static_cast<aggregate_data*>(
-        sqlite3_aggregate_context(ctx, sizeof(aggregate_data)));
-    CHECK(agg->initialized);
-    agg->value.Reset();
+    aggregate_data* agg =
+        static_cast<aggregate_data*>(sqlite3_aggregate_context(ctx, 0));
+    if (agg != nullptr) agg->value.Reset();
   }
 
   aggregate_data* GetAggregate(sqlite3_context* ctx) {
@@ -590,7 +640,7 @@ class CustomAggregate {
         sqlite3_aggregate_context(ctx, sizeof(aggregate_data)));
     if (!agg->initialized) {
       Isolate* isolate = env_->isolate();
-      Local<Value> start_v = Local<Value>::New(isolate, start_);
+      Local<Value> start_v = start_.Get(isolate);
       if (start_v->IsFunction()) {
         auto fn = start_v.As<Function>();
         MaybeLocal<Value> retval =
@@ -616,10 +666,10 @@ class CustomAggregate {
   Environment* env_;
   BaseObjectWeakPtr<Database> db_;
   bool use_bigint_args_;
-  Global<Value> start_;
-  Global<Function> step_fn_;
-  Global<Function> inverse_fn_;
-  Global<Function> result_fn_;
+  OwnedValue start_;
+  OwnedValue step_fn_;
+  OwnedValue inverse_fn_;
+  OwnedValue result_fn_;
 };
 
 class BackupJob : public ThreadPoolWork {
@@ -815,8 +865,8 @@ UserDefinedFunction::UserDefinedFunction(Environment* env,
                                          BaseObjectWeakPtr<Database> db,
                                          bool use_bigint_args)
     : env_(env),
-      fn_(env->isolate(), fn),
       db_(std::move(db)),
+      fn_(db_.get(), Database::kOwnedValues, fn),
       use_bigint_args_(use_bigint_args) {
   db_->user_defined_functions_.insert(this);
 }
@@ -834,7 +884,7 @@ void UserDefinedFunction::xFunc(sqlite3_context* ctx,
   Environment* env = self->env_;
   Isolate* isolate = env->isolate();
   auto recv = Undefined(isolate);
-  auto fn = self->fn_.Get(isolate);
+  auto fn = self->fn_.Get(isolate).As<Function>();
   LocalVector<Value> js_argv(isolate);
   js_argv.reserve(argc);
 
@@ -1073,7 +1123,7 @@ VirtualTableModule::VirtualTableModule(Environment* env,
                                        bool direct_only)
     : env_(env),
       db_(std::move(db)),
-      rows_fn_(env->isolate(), rows_fn),
+      rows_fn_(db_.get(), Database::kOwnedValues, rows_fn),
       schema_sql_(std::move(schema_sql)),
       num_columns_(num_columns),
       hidden_col_indices_(std::move(hidden_col_indices)),
@@ -1405,7 +1455,7 @@ int VirtualTableModule::xFilter(sqlite3_vtab_cursor* pCursor,
 
   // Call the rows() function.
   auto recv = Undefined(isolate);
-  auto fn = mod->rows_fn_.Get(isolate);
+  auto fn = mod->rows_fn_.Get(isolate).As<Function>();
   MaybeLocal<Value> retval =
       fn->Call(env->context(), recv, js_args.size(), js_args.data());
   Local<Value> result;
@@ -1584,7 +1634,10 @@ int VirtualTableModule::xRowid(sqlite3_vtab_cursor* pCursor,
 }
 
 void VirtualTableModule::xDestroyModule(void* pAux) {
-  delete static_cast<VirtualTableModule*>(pAux);
+  std::unique_ptr<VirtualTableModule> mod(
+      static_cast<VirtualTableModule*>(pAux));
+  Database* db = mod->db_.get();
+  if (db != nullptr) db->ReleaseModule(std::move(mod));
 }
 
 Database::Database(Environment* env,
@@ -1875,6 +1928,25 @@ void Database::FinalizeStatements() {
     statements_.erase(it);
     stmt->Finalize();
   }
+}
+
+void Database::ReleaseModule(std::unique_ptr<VirtualTableModule> mod) {
+  released_modules_.push_back(std::move(mod));
+  // The handle is empty when this database is being garbage collected. The
+  // modules are deleted together with it then.
+  if (released_modules_.size() > 1 || persistent().IsEmpty()) return;
+  env()->SetImmediate(
+      [weak = BaseObjectWeakPtr<Database>(this)](Environment* env) {
+        BaseObjectPtr<Database> db(weak.get());
+        if (db) db->DeleteReleasedModules();
+      },
+      CallbackFlags::kUnrefed);
+}
+
+void Database::DeleteReleasedModules() {
+  // Deleting a module can cause a garbage collection, which can add modules.
+  std::vector<std::unique_ptr<VirtualTableModule>> modules;
+  modules.swap(released_modules_);
 }
 
 void Database::TrackStatement(Statement* statement) {
@@ -2265,6 +2337,7 @@ void Database::Close(const FunctionCallbackInfo<Value>& args) {
   db->permission_vfs_.reset();
   // Backups can defer SQLite destruction until after the connection is closed.
   db->user_defined_functions_.clear();
+  db->DeleteReleasedModules();
 }
 
 void Database::Dispose(const v8::FunctionCallbackInfo<v8::Value>& args) {
@@ -2781,6 +2854,7 @@ void Database::CreateModule(const FunctionCallbackInfo<Value>& args) {
   Environment* env = Environment::GetCurrent(args);
   THROW_AND_RETURN_ON_BAD_STATE(env, !db->IsOpen(), "database is not open");
   THROW_AND_RETURN_IF_IN_AUTHORIZER(env, db);
+  db->DeleteReleasedModules();
 
   if (!args[0]->IsString()) {
     THROW_ERR_INVALID_ARG_TYPE(env->isolate(),
@@ -3582,7 +3656,8 @@ Statement::Statement(Environment* env,
                      Local<Object> object,
                      BaseObjectPtr<Database> db,
                      StatementPtr stmt)
-    : BaseObject(env, object), db_(std::move(db)), statement_(std::move(stmt)) {
+    : BaseObject(env, object), db_(db.get()), statement_(std::move(stmt)) {
+  object->SetInternalField(kDatabaseObject, db_->object());
   db_->TrackStatement(this);
   MakeWeak();
   use_big_ints_ = db_->use_big_ints();
@@ -3597,6 +3672,8 @@ Statement::~Statement() {
   // Runs from a garbage collection callback, so finalizing the statement here
   // must not reach back into JavaScript. The scope has to live here rather than
   // in Close(), which is shared with the JS-facing close() and dispose().
+  // A database that is destroyed first has already finalized the statement.
+  if (!db_) return;
   DestructorScope destructor_scope(db_.get());
   Close();
 }
@@ -3611,8 +3688,10 @@ void Statement::Close() {
 
 void Statement::Finalize() {
   TraceEventSuppressionGuard trace_guard(db_.get());
-  statement_.reset();
   InvalidateColumnNameCache();
+  // Closing a virtual table cursor can run JavaScript. This statement can be
+  // garbage collected during that, so it must not be used afterwards.
+  StatementPtr statement = std::move(statement_);
 }
 
 void Statement::InvalidateColumnNameCache() {
@@ -4716,7 +4795,7 @@ BaseObjectPtr<Statement> SQLTagStore::PrepareStatement(
 
   BaseObjectPtr<Statement> stmt = nullptr;
   if (session->sql_tags_.Exists(sql)) {
-    stmt = session->sql_tags_.Get(sql);
+    stmt.reset(session->sql_tags_.Get(sql)->stmt.get());
     if (stmt->IsFinalized()) {
       session->sql_tags_.Erase(sql);
       stmt = nullptr;
@@ -4753,7 +4832,8 @@ BaseObjectPtr<Statement> SQLTagStore::PrepareStatement(
       return BaseObjectPtr<Statement>();
     }
 
-    session->sql_tags_.Put(sql, stmt_obj);
+    session->sql_tags_.Put(
+        sql, std::make_shared<CachedStatement>(session, stmt_obj.get()));
     stmt = stmt_obj;
   }
 
@@ -4834,7 +4914,8 @@ BaseObjectPtr<Statement> Statement::Create(Environment* env,
 StatementIterator::StatementIterator(Environment* env,
                                      Local<Object> object,
                                      BaseObjectPtr<Statement> stmt)
-    : BaseObject(env, object), stmt_(std::move(stmt)) {
+    : BaseObject(env, object), stmt_(stmt.get()) {
+  object->SetInternalField(kStatementObject, stmt_->object());
   MakeWeak();
   done_ = false;
   statement_reset_generation_ = stmt_->reset_generation_;
@@ -4999,7 +5080,8 @@ Session::Session(Environment* env,
                  SessionPtr session)
     : BaseObject(env, object),
       session_(std::move(session)),
-      database_(std::move(database)) {
+      database_(database.get()) {
+  object->SetInternalField(kDatabaseObject, database_->object());
   database_->sessions_.insert(this);
   MakeWeak();
 }
