@@ -7,7 +7,12 @@ const common = require('../common');
 const assert = require('assert');
 const { subscribe } = require('diagnostics_channel');
 const { once } = require('events');
-const { Worker } = require('worker_threads');
+const { setImmediate } = require('timers/promises');
+const { isMainThread, Worker } = require('worker_threads');
+
+if (!isMainThread) {
+  common.skip('the registry is only published on the main thread');
+}
 
 let threadIds = [];
 subscribe('worker_threads.main.registry', (message) => {
@@ -23,6 +28,11 @@ subscribe('worker_threads.main.registry', (message) => {
   const [nestedThreadId] = await once(worker, 'message');
   assert.deepStrictEqual(threadIds, [worker.threadId, nestedThreadId]);
   await worker.terminate();
+  // The port of the nested worker doesn't keep the event loop alive. Run one
+  // more iteration, so that the port is closed before the process exits. The
+  // first callback can still run in the current iteration.
+  await setImmediate();
+  await setImmediate();
 })().then(common.mustCall());
 
 process.on('exit', () => {
