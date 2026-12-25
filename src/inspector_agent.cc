@@ -1132,9 +1132,8 @@ void Agent::ToggleNetworkTracking(Isolate* isolate, Local<Function> fn) {
 }
 
 void Agent::WaitForDisconnect() {
-  THROW_IF_INSUFFICIENT_PERMISSIONS(parent_env_,
-                                    permission::PermissionScope::kInspector,
-                                    "WaitForDisconnect");
+  // This is part of the shutdown of the inspector, so it is also needed when
+  // the permission to use the inspector was dropped.
   if (!parent_env_->should_create_inspector() && !client_) {
     ThrowUninitializedInspectorError(parent_env_);
     return;
