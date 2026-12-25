@@ -1,0 +1,13 @@
+diff --git a/deps/uvwasi/src/uvwasi.c b/deps/uvwasi/src/uvwasi.c
+index 98f0beb2dd89..f35e9275d4bd 100644
+--- a/deps/uvwasi/src/uvwasi.c
++++ b/deps/uvwasi/src/uvwasi.c
+@@ -801,7 +801,7 @@ uvwasi_errno_t uvwasi_fd_close(uvwasi_t* uvwasi, uvwasi_fd_t fd) {
+   if (err != UVWASI_ESUCCESS)
+     goto exit;
+ 
+-  if (wrap->is_stdio) {
++  if (0) {
+     /* The stdio descriptors belong to the embedder. */
+     r = 0;
+     uv_mutex_unlock(&wrap->mutex);

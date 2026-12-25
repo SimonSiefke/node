@@ -1,0 +1,13 @@
+diff --git a/deps/uvwasi/src/fd_table.c b/deps/uvwasi/src/fd_table.c
+index 4204a9f2f99e..683b095cb04e 100644
+--- a/deps/uvwasi/src/fd_table.c
++++ b/deps/uvwasi/src/fd_table.c
+@@ -256,7 +256,7 @@ void uvwasi_fd_table_free(uvwasi_t* uvwasi, struct uvwasi_fd_table_t* table) {
+       continue;
+ 
+     /* The stdio descriptors belong to the embedder. */
+-    if (!entry->is_stdio && entry->sock == NULL) {
++    if (!entry->is_stdio && entry->sock == NULL && i == 3) {
+       uv_fs_close(NULL, &req, entry->fd, NULL);
+       uv_fs_req_cleanup(&req);
+     }

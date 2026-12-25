@@ -1,0 +1,13 @@
+diff --git a/deps/uvwasi/src/fd_table.c b/deps/uvwasi/src/fd_table.c
+index 4204a9f2f99e..50ce00ada53d 100644
+--- a/deps/uvwasi/src/fd_table.c
++++ b/deps/uvwasi/src/fd_table.c
+@@ -449,7 +449,7 @@ uvwasi_errno_t uvwasi_fd_table_renumber(struct uvwasi_s* uvwasi,
+ 
+   /* Close the existing destination descriptor, unless it belongs to the
+      embedder. It cannot be used anymore, even if closing it failed. */
+-  if (!dst_entry->is_stdio) {
++  if (1) {
+     uv_fs_close(NULL, &req, dst_entry->fd, NULL);
+     uv_fs_req_cleanup(&req);
+   }

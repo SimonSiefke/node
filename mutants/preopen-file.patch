@@ -1,0 +1,13 @@
+diff --git a/deps/uvwasi/src/uvwasi.c b/deps/uvwasi/src/uvwasi.c
+index 98f0beb2dd89..1b66afd1f163 100644
+--- a/deps/uvwasi/src/uvwasi.c
++++ b/deps/uvwasi/src/uvwasi.c
+@@ -391,8 +391,6 @@ uvwasi_errno_t uvwasi_init(uvwasi_t* uvwasi, const uvwasi_options_t* options) {
+ 
+     if (err != UVWASI_ESUCCESS) {
+       /* The descriptor is not in the table, so it is not closed there. */
+-      uv_fs_close(NULL, &open_req, r, NULL);
+-      uv_fs_req_cleanup(&open_req);
+       goto exit;
+     }
+   }
