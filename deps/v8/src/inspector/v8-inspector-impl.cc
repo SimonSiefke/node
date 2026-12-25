@@ -261,6 +261,15 @@ void V8InspectorImpl::disconnect(V8InspectorSessionImpl* session) {
 
 std::shared_ptr<InspectedContext> V8InspectorImpl::getContext(
     int groupId, int contextId) const {
+  std::shared_ptr<InspectedContext> context =
+      findContextIncludingCollected(groupId, contextId);
+  if (!context || context->isCollected()) return nullptr;
+  return context;
+}
+
+std::shared_ptr<InspectedContext>
+V8InspectorImpl::findContextIncludingCollected(int groupId,
+                                               int contextId) const {
   if (!groupId || !contextId) return nullptr;
 
   auto contextGroupIt = m_contexts.find(groupId);
@@ -341,7 +350,7 @@ void V8InspectorImpl::contextCollected(int groupId, int contextId) {
   }
 
   std::shared_ptr<InspectedContext> inspectedContext =
-      getContext(groupId, contextId);
+      findContextIncludingCollected(groupId, contextId);
   if (!inspectedContext) return;
 
   forEachSession(groupId, [&inspectedContext](V8InspectorSessionImpl* session) {
@@ -469,7 +478,7 @@ v8::MaybeLocal<v8::Context> V8InspectorImpl::exceptionMetaDataContext() {
 
 void V8InspectorImpl::discardInspectedContext(int contextGroupId,
                                               int contextId) {
-  auto context = getContext(contextGroupId, contextId);
+  auto context = findContextIncludingCollected(contextGroupId, contextId);
   if (!context) return;
   m_uniqueIdToContextId.erase(context->uniqueId().pair());
   m_contexts[contextGroupId]->erase(contextId);

@@ -1058,6 +1058,7 @@ void V8RuntimeAgentImpl::bindingCallback(
 
 void V8RuntimeAgentImpl::addBinding(InspectedContext* context,
                                     const String16& name) {
+  if (context->isCollected()) return;
   int contextId = context->contextId();
   auto it = m_activeBindings.find(name);
   if (it != m_activeBindings.end() && it->second.count(contextId)) {
