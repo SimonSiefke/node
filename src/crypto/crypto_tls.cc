@@ -1185,7 +1185,7 @@ int TLSWrap::DoWrite(WriteWrap* w,
   // defer reentrant write calls:
   if (in_ssl_library_call()) {
     Debug(this, "Deferring write issued from the SSL library's stack");
-    CHECK(!current_write_);
+    if (current_write_) return UV_EBUSY;
     current_write_.reset(w->GetAsyncWrap());
 
     if (length > 0) {
@@ -1227,7 +1227,7 @@ int TLSWrap::DoWrite(WriteWrap* w,
     if (cycle_depth_ == 0) ClearOut();
     if (BIO_pending(enc_out_) == 0) {
       Debug(this, "No pending encrypted output, writing to underlying stream");
-      CHECK(!current_empty_write_);
+      if (current_empty_write_) return UV_EBUSY;
       current_empty_write_.reset(w->GetAsyncWrap());
       StreamWriteResult res =
           underlying_stream()->Write(bufs, count, send_handle);
@@ -1241,8 +1241,10 @@ int TLSWrap::DoWrite(WriteWrap* w,
     }
   }
 
-  // Store the current write wrap
-  CHECK(!current_write_);
+  // Store the current write wrap. There can already be one if two streams write
+  // to this one, for example when the socket is used after it was passed to
+  // another TLS socket.
+  if (current_write_) return UV_EBUSY;
   current_write_.reset(w->GetAsyncWrap());
 
   // Write encrypted data to underlying stream and call Done().
