@@ -1,0 +1,104 @@
+name: Crash builds 1
+
+# Sanitizer builds that are used to look for crashes. Only for this fork.
+
+on:
+  push:
+    branches: [ci/crash-builds-1]
+
+env:
+  CLANG_VERSION: '19'
+  RUSTC_VERSION: '1.88'
+  CC: sccache clang-19
+  CXX: sccache clang++-19
+  SCCACHE_GHA_ENABLED: 'true'
+  SCCACHE_IDLE_TIMEOUT: '0'
+  CARGO_BUILD_RUSTC_WRAPPER: sccache
+  ASAN_OPTIONS: detect_leaks=0:intercept_tls_get_addr=0
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: asan, flags: --enable-asan }
+          - { name: dchecks, flags: --v8-with-dchecks }
+          - { name: release, flags: '' }
+    name: build ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - name: Install Clang and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "clang-$CLANG_VERSION" "llvm-$CLANG_VERSION" "libclang-rt-$CLANG_VERSION-dev" ninja-build
+      - name: Install Rust
+        run: rustup override set "$RUSTC_VERSION"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.15'
+          allow-prereleases: true
+      - uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
+        with:
+          version: v0.19.0
+      - name: Build
+        env:
+          FLAGS: ${{ matrix.flags }}
+        run: |
+          ./configure --ninja --v8-enable-temporal-support $FLAGS
+          ninja -C out/Release node
+          mkdir "$RUNNER_TEMP/binaries"
+          cp out/Release/node "$RUNNER_TEMP/binaries/node-${{ matrix.name }}"
+          ls -lh "$RUNNER_TEMP/binaries"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: node-${{ matrix.name }}
+          path: ${{ runner.temp }}/binaries
+
+  test:
+    needs: build
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [asan, dchecks]
+        run: ['0,5', '1,5', '2,5', '3,5', '4,5']
+    name: test ${{ matrix.name }} ${{ matrix.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.15'
+          allow-prereleases: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: node-${{ matrix.name }}
+          path: ${{ runner.temp }}/binaries
+      - name: Test
+        env:
+          NAME: ${{ matrix.name }}
+          RUN: ${{ matrix.run }}
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          cp "$RUNNER_TEMP/binaries/node-$NAME" "$RUNNER_TEMP/bin/node"
+          chmod +x "$RUNNER_TEMP/bin/node"
+          python3 tools/test.py -j 4 -p mono --timeout 240 "--run=$RUN" --flaky-tests=dontcare --shell "$RUNNER_TEMP/bin/node" parallel sequential es-module client-proxy test-runner > "$RUNNER_TEMP/test.log" 2>&1 || true
+          grep -E 'AddressSanitizer|Fatal error|Assertion|CRASHED' "$RUNNER_TEMP/test.log" | sort | uniq -c | head -100
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: test-${{ matrix.name }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/test.log
