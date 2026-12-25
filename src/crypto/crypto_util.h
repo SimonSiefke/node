@@ -350,6 +350,8 @@ class CryptoJob : public AsyncWrap, public ThreadPoolWork {
       {
         node::errors::TryCatchScope try_catch(env);
         if (ptr->ToResult(&err, &result).IsNothing()) {
+          // The worker is being terminated, nobody is waiting for the result.
+          if (IsTerminating(env, try_catch)) return;
           CHECK(try_catch.HasCaught());
           CHECK(try_catch.CanContinue());
           err = try_catch.Exception();
@@ -366,6 +368,7 @@ class CryptoJob : public AsyncWrap, public ThreadPoolWork {
       {
         node::errors::TryCatchScope try_catch(env);
         if (!ToWebCryptoJobResult(env, result).ToLocal(&webcrypto_result)) {
+          if (IsTerminating(env, try_catch)) return;
           CHECK(try_catch.HasCaught());
           CHECK(try_catch.CanContinue());
           ptr->RejectWebCrypto(try_catch.Exception());
@@ -393,6 +396,7 @@ class CryptoJob : public AsyncWrap, public ThreadPoolWork {
       // thrown and we should have caught it. Otherwise, args[0] and args[1]
       // both should have been set to a value, even if the value is undefined.
       if (ptr->ToResult(&args[0], &args[1]).IsNothing()) {
+        if (IsTerminating(env, try_catch)) return;
         CHECK(try_catch.HasCaught());
         CHECK(try_catch.CanContinue());
         exception = try_catch.Exception();
@@ -410,6 +414,13 @@ class CryptoJob : public AsyncWrap, public ThreadPoolWork {
 
   virtual v8::Maybe<void> ToResult(v8::Local<v8::Value>* err,
                                    v8::Local<v8::Value>* result) = 0;
+
+  // Whether creating the result failed because the execution of JavaScript is
+  // being terminated, for example by worker.terminate(). There is no exception
+  // to report in that case.
+  static bool IsTerminating(Environment* env, const v8::TryCatch& try_catch) {
+    return !try_catch.CanContinue() || !env->can_call_into_js();
+  }
 
   CryptoJobMode mode() const { return mode_; }
 
