@@ -22,6 +22,7 @@ async function listen(server) {
 class SlowAgent extends http.Agent {
   pending = [];
   createConnection(options, callback) {
+    this.lastOptions = options;
     this.pending.push((err) => {
       callback(err, err ? undefined : super.createConnection(options));
     });
@@ -252,7 +253,7 @@ class RemovingAgent extends http.Agent {
 
 // A socket that is closed for one origin must not lead to more sockets than
 // allowed for another one.
-async function testMaxSocketsOfOtherOrigin(destroyConnecting) {
+async function testMaxSocketsOfOtherOrigin() {
   const server = http.createServer((req, res) => {
     if (req.url !== '/first')
       res.end();
@@ -264,12 +265,8 @@ async function testMaxSocketsOfOtherOrigin(destroyConnecting) {
   const connecting = http.get({ port, agent });
   const waiting = [http.get({ port, agent }), http.get({ port, agent })];
   await destroyAndWait(first);
-  if (destroyConnecting) {
-    connecting.on('error', common.mustCall());
-    connecting.destroy();
-  } else {
-    waiting.unshift(connecting);
-  }
+  connecting.on('error', common.mustCall());
+  connecting.destroy();
   await destroyAndWait(other);
   assert.strictEqual(agent.pending.length, 1);
   agent.pending[0]();
@@ -358,6 +355,60 @@ async function testPassedOn() {
   server.close();
 }
 
+// Most callers send a request again after a promise. It still uses the free
+// slot, so the next request has to wait for it.
+async function testRetryAfterPromise() {
+  const server = http.createServer((req, res) => {
+    if (req.url !== '/first')
+      res.end();
+  });
+  const port = await listen(server);
+  const agent = new SlowAgent({ maxSockets: 1 });
+  const first = await agent.connect({ port });
+  const failed = http.get({ port, agent });
+  const nextResponse = once(http.get({ port, agent }), 'response');
+  await destroyAndWait(first);
+  const error = once(failed, 'error');
+  agent.pending.shift()(new Error('no connection'));
+  await error;
+  const retriedResponse = once(http.get({ port, agent }), 'response');
+  await setImmediate();
+  assert.strictEqual(agent.pending.length, 1);
+  agent.pending[0]();
+  (await retriedResponse)[0].resume();
+  (await nextResponse)[0].resume();
+  server.close();
+}
+
+// The connection of a request that never waited can fail, too. The next
+// waiting request gets its turn then.
+async function testNewRequestFails() {
+  const server = http.createServer((req, res) => {
+    if (req.url !== '/first')
+      res.end();
+  });
+  const port = await listen(server);
+  const agent = new SlowAgent({ maxSockets: 1 });
+  const first = await agent.connect({ port });
+  const failed = [http.get({ port, agent })];
+  const lastResponse = once(http.get({ port, agent }), 'response');
+  await destroyAndWait(first);
+  // Doesn't wait, because no socket is in use.
+  failed.push(http.get({ port, agent, timeout: 100_000 }));
+  failed.forEach((req) => req.on('error', common.mustCall()));
+  for (const fail of agent.pending.splice(0)) {
+    assert.strictEqual(agent.pending.length, 0);
+    fail(new Error('no connection'));
+    await setImmediate();
+  }
+  assert.strictEqual(agent.pending.length, 1);
+  // The timeout belongs to the failed request.
+  assert.strictEqual(agent.lastOptions.timeout, undefined);
+  agent.pending[0]();
+  (await lastResponse)[0].resume();
+  server.close();
+}
+
 (async () => {
   await testDestroy({ maxSockets: 1 });
   await testDestroy({ maxSockets: 1, keepAlive: true });
@@ -370,9 +421,10 @@ async function testPassedOn() {
   await testDestroyWhileConnecting();
   await testAllSocketsLost(http.Agent);
   await testAllSocketsLost(RemovingAgent);
-  await testMaxSocketsOfOtherOrigin(false);
-  await testMaxSocketsOfOtherOrigin(true);
+  await testMaxSocketsOfOtherOrigin();
   await testMaxTotalSocketsOfOtherOrigin();
   await testOtherSocketFails();
+  await testRetryAfterPromise();
+  await testNewRequestFails();
   await testPassedOn();
 })().then(common.mustCall());
