@@ -38,14 +38,17 @@ async function getCommonName(server, servername) {
   server.listen(0);
   await once(server, 'listening');
 
-  let old = 0;
-  const registry = new FinalizationRegistry(() => old++);
-  for (let i = 0; i < 10; i++) {
+  // This is a separate function, so that no variable keeps a context alive.
+  let released = 0;
+  const registry = new FinalizationRegistry(() => released++);
+  const addContext = (servername) => {
     const secureContext = tls.createSecureContext(load('agent2'));
     registry.register(secureContext.context);
-    server.addContext(i % 2 ? 'a.example.com' : 'A.example.com', secureContext);
-  }
-  await gcUntil('old contexts are released', () => old >= 9);
+    server.addContext(servername, secureContext);
+  };
+  addContext('a.example.com');
+  addContext('a.example.com.');
+  await gcUntil('old context is released', () => released === 1);
   assert.strictEqual(await getCommonName(server, 'a.example.com'), 'agent2');
 
   // The most recently added context is used.
