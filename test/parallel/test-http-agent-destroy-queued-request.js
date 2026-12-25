@@ -18,6 +18,29 @@ async function listen(server) {
   return server.address().port;
 }
 
+// Creates sockets when the test asks for it.
+class SlowAgent extends http.Agent {
+  pending = [];
+  createConnection(options, callback) {
+    this.pending.push((err) => {
+      callback(err, err ? undefined : super.createConnection(options));
+    });
+  }
+  async connect(options) {
+    const req = http.get({ ...options, agent: this, path: '/first' });
+    req.on('error', () => {});
+    this.pending.shift()();
+    await once(req, 'socket');
+    return req;
+  }
+}
+
+async function destroyAndWait(req) {
+  const closed = new Promise((resolve) => req.on('close', resolve));
+  req.destroy();
+  await closed;
+}
+
 async function testDestroy(agentOptions) {
   // Never responds to the first request.
   const server = http.createServer((req, res) => {
@@ -99,14 +122,13 @@ async function testDestroyAll() {
   }
   assert.deepStrictEqual(Object.keys(agent.requests), []);
   await once(first, 'socket');
-  first.destroy();
-  await new Promise((resolve) => first.on('close', resolve));
+  await destroyAndWait(first);
   assert.deepStrictEqual(Object.keys(agent.sockets), []);
   server.close();
 }
 
 // A socket that can not be created must not block the queue.
-async function testCreateConnectionError(agentOptions) {
+async function testCreateConnectionError(agentOptions, slow) {
   const server = http.createServer((req, res) => {
     if (req.url !== '/first')
       res.end();
@@ -120,34 +142,35 @@ async function testCreateConnectionError(agentOptions) {
         process.nextTick(callback, new Error('no connection'));
         return;
       }
-      return super.createConnection(options, callback);
+      const socket = super.createConnection(options);
+      if (!slow)
+        return socket;
+      process.nextTick(callback, null, socket);
     }
   }
   const agent = new TestAgent(agentOptions);
   const first = http.get({ port, agent, path: '/first' });
+  first.on('error', common.mustCall());
   await once(first, 'socket');
 
   const failed = http.get({ port, agent });
-  let retried;
+  const next = http.get({ port, agent });
+  const nextResponse = once(next, 'response');
+  let retriedResponse;
   failed.on('error', common.mustCall((err) => {
     assert.strictEqual(err.message, 'no connection');
-    // Has to wait, because the free slot is used for the next request.
-    retried = http.get({ port, agent });
+    // Uses the free slot, so the next request has to wait for it.
+    retriedResponse = once(http.get({ port, agent }), 'response');
   }));
-  failed.on('close', common.mustCall());
-  const next = http.get({ port, agent });
-
-  first.on('error', common.mustCall());
   first.destroy();
-  const [response] = await once(next, 'response');
-  assert.strictEqual(agent.totalSocketCount, 1);
-  const retriedResponse = once(retried, 'response');
-  response.resume();
-  (await retriedResponse)[0].resume();
-  await once(retried, 'close');
-  assert.deepStrictEqual(Object.keys(agent.requests), []);
+  await new Promise((resolve) => failed.on('close', common.mustCall(resolve)));
+  await setImmediate();
+  assert.strictEqual(calls, 3);
 
-  agent.destroy();
+  (await retriedResponse)[0].resume();
+  (await nextResponse)[0].resume();
+  await once(next, 'close');
+  assert.deepStrictEqual(Object.keys(agent.requests), []);
   server.close();
 }
 
@@ -158,39 +181,23 @@ async function testDestroyWhileConnecting() {
       res.end();
   });
   const port = await listen(server);
-
-  let connect;
-  class TestAgent extends http.Agent {
-    createConnection(options, callback) {
-      connect = () => callback(null, super.createConnection(options));
-    }
-  }
-  const agent = new TestAgent({ maxSockets: 1 });
-  const first = http.get({ port, agent, path: '/first' });
-  first.on('error', common.mustCall());
-  connect();
-  await once(first, 'socket');
+  const agent = new SlowAgent({ maxSockets: 1 });
+  const first = await agent.connect({ port });
 
   const destroyed = http.get({ port, agent });
   destroyed.on('error', common.mustCall());
   destroyed.on('socket', common.mustNotCall());
   const last = http.get({ port, agent });
-
-  connect = undefined;
-  first.destroy();
-  while (connect === undefined) await setImmediate();
-  destroyed.destroy();
-  await setImmediate();
-  assert.strictEqual(destroyed.closed, true);
+  await destroyAndWait(first);
+  assert.strictEqual(agent.pending.length, 1);
+  await destroyAndWait(destroyed);
 
   // The socket is used for the next request.
-  connect();
+  agent.pending[0]();
   const [response] = await once(last, 'response');
   response.resume();
   await once(last, 'close');
   assert.deepStrictEqual(Object.keys(agent.requests), []);
-
-  agent.destroy();
   server.close();
 }
 
@@ -243,30 +250,9 @@ class RemovingAgent extends http.Agent {
   }
 }
 
-// Creates sockets when the test asks for it.
-class SlowAgent extends http.Agent {
-  pending = [];
-  createConnection(options, callback) {
-    this.pending.push(() => callback(null, super.createConnection(options)));
-  }
-  async connect(options) {
-    const req = http.get({ ...options, agent: this, path: '/first' });
-    req.on('error', () => {});
-    this.pending.shift()();
-    await once(req, 'socket');
-    return req;
-  }
-}
-
-async function destroyAndWait(req) {
-  const closed = new Promise((resolve) => req.on('close', resolve));
-  req.destroy();
-  await closed;
-}
-
 // A socket that is closed for one origin must not lead to more sockets than
 // allowed for another one.
-async function testMaxSocketsOfOtherOrigin() {
+async function testMaxSocketsOfOtherOrigin(destroyConnecting) {
   const server = http.createServer((req, res) => {
     if (req.url !== '/first')
       res.end();
@@ -275,8 +261,15 @@ async function testMaxSocketsOfOtherOrigin() {
   const agent = new SlowAgent({ maxSockets: 1 });
   const first = await agent.connect({ port, host: 'localhost' });
   const other = await agent.connect({ port, host: '127.0.0.1' });
+  const connecting = http.get({ port, agent });
   const waiting = [http.get({ port, agent }), http.get({ port, agent })];
   await destroyAndWait(first);
+  if (destroyConnecting) {
+    connecting.on('error', common.mustCall());
+    connecting.destroy();
+  } else {
+    waiting.unshift(connecting);
+  }
   await destroyAndWait(other);
   assert.strictEqual(agent.pending.length, 1);
   agent.pending[0]();
@@ -309,16 +302,77 @@ async function testMaxTotalSocketsOfOtherOrigin() {
   server.close();
 }
 
+// A failed connection must not end a request that already has another socket.
+async function testOtherSocketFails() {
+  const server = http.createServer((req, res) => {
+    if (req.url !== '/first')
+      res.end();
+  });
+  const port = await listen(server);
+  const agent = new SlowAgent({ maxSockets: 2 });
+  const first = await agent.connect({ port });
+  const second = await agent.connect({ port });
+  const waiting = [http.get({ port, agent }), http.get({ port, agent })];
+  const responses = waiting.map((req) => once(req, 'response'));
+  await destroyAndWait(first);
+  await destroyAndWait(second);
+  const [fail, connect] = agent.pending.splice(0);
+  connect();
+  await once(waiting[0], 'socket');
+  fail(new Error('no connection'));
+  await setImmediate();
+  assert.strictEqual(agent.pending.length, 1);
+  agent.pending[0]();
+  for (const [response] of await Promise.all(responses))
+    response.resume();
+  server.close();
+}
+
+// A request that is passed on to another agent waits like any other one.
+async function testPassedOn() {
+  const server = http.createServer((req, res) => {
+    if (req.url !== '/first')
+      res.end();
+  });
+  const port = await listen(server);
+  const other = new http.Agent({ maxSockets: 1 });
+  class PassingAgent extends http.Agent {
+    createSocket(req, options, callback) {
+      if (req.path === '/first')
+        super.createSocket(req, options, callback);
+      else
+        other.addRequest(req, options);
+    }
+  }
+  const agent = new PassingAgent({ maxSockets: 1 });
+  const first = http.get({ port, agent, path: '/first' });
+  const second = http.get({ port, agent: other, path: '/first' });
+  first.on('error', common.mustCall());
+  second.on('error', common.mustCall());
+  await Promise.all([once(first, 'socket'), once(second, 'socket')]);
+  const passedOn = http.get({ port, agent });
+  await destroyAndWait(first);
+  await destroyAndWait(second);
+  const [response] = await once(passedOn, 'response');
+  response.resume();
+  server.close();
+}
+
 (async () => {
   await testDestroy({ maxSockets: 1 });
   await testDestroy({ maxSockets: 1, keepAlive: true });
   await testDestroy({ maxTotalSockets: 1 });
   await testDestroyAll();
-  await testCreateConnectionError({ maxSockets: 1 });
-  await testCreateConnectionError({ maxTotalSockets: 1 });
+  for (const slow of [false, true]) {
+    await testCreateConnectionError({ maxSockets: 1 }, slow);
+    await testCreateConnectionError({ maxTotalSockets: 1 }, slow);
+  }
   await testDestroyWhileConnecting();
   await testAllSocketsLost(http.Agent);
   await testAllSocketsLost(RemovingAgent);
-  await testMaxSocketsOfOtherOrigin();
+  await testMaxSocketsOfOtherOrigin(false);
+  await testMaxSocketsOfOtherOrigin(true);
   await testMaxTotalSocketsOfOtherOrigin();
+  await testOtherSocketFails();
+  await testPassedOn();
 })().then(common.mustCall());
