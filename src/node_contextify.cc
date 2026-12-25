@@ -1540,7 +1540,15 @@ MaybeLocal<Object> ContextifyFunction::CompileFunctionAndCacheResult(
 
   Local<Function> fn;
   if (!maybe_fn.ToLocal(&fn)) {
-    CHECK(try_catch.HasCaught());
+    if (!try_catch.HasCaught()) {
+      // V8 doesn't throw if a parameter is not an identifier or if a context
+      // extension can't be used.
+      THROW_ERR_INVALID_ARG_VALUE(
+          env,
+          "The function could not be compiled because of an invalid parameter "
+          "name or context extension");
+      return {};
+    }
     if (!try_catch.HasTerminated()) {
       errors::DecorateErrorStack(env, try_catch);
     }
