@@ -1687,7 +1687,10 @@ static void BroadcastChannel(const FunctionCallbackInfo<Value>& args) {
 
 static void ExposeLazyDOMExceptionPropertyGetter(
     Local<v8::Name> name, const v8::PropertyCallbackInfo<Value>& info) {
-  auto context = info.GetIsolate()->GetCurrentContext();
+  // The property can be read from another context, for example when globalThis
+  // is the sandbox of a vm context. That one may still be initializing.
+  Local<Context> context =
+      info.Holder()->GetCreationContextChecked(info.GetIsolate());
   Local<Function> domexception;
   if (!GetDOMException(context).ToLocal(&domexception)) {
     // V8 will have scheduled an error to be thrown.
