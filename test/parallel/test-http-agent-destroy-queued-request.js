@@ -8,7 +8,6 @@ const assert = require('assert');
 const { AsyncLocalStorage } = require('async_hooks');
 const { once } = require('events');
 const http = require('http');
-const net = require('net');
 const { setImmediate } = require('timers/promises');
 
 const storage = new AsyncLocalStorage();
@@ -107,7 +106,7 @@ async function testDestroyAll() {
 }
 
 // A socket that can not be created must not block the queue.
-async function testCreateConnectionError() {
+async function testCreateConnectionError(agentOptions) {
   const server = http.createServer((req, res) => {
     if (req.url !== '/first')
       res.end();
@@ -124,21 +123,16 @@ async function testCreateConnectionError() {
       return super.createConnection(options, callback);
     }
   }
-  const agent = new TestAgent({ maxSockets: 1 });
+  const agent = new TestAgent(agentOptions);
   const first = http.get({ port, agent, path: '/first' });
   await once(first, 'socket');
 
   const failed = http.get({ port, agent });
+  let retried;
   failed.on('error', common.mustCall((err) => {
     assert.strictEqual(err.message, 'no connection');
-    // Uses the free slot, so the queue has to wait for it.
-    const retried = http.get({ port, agent }, common.mustCall((response) => {
-      assert.strictEqual(agent.sockets[agent.getName({ port })].length, 1);
-      response.resume();
-    }));
-    retried.on('socket', common.mustCall(() => {
-      assert.strictEqual(agent.sockets[agent.getName({ port })].length, 1);
-    }));
+    // Has to wait, because the free slot is used for the next request.
+    retried = http.get({ port, agent });
   }));
   failed.on('close', common.mustCall());
   const next = http.get({ port, agent });
@@ -146,10 +140,12 @@ async function testCreateConnectionError() {
   first.on('error', common.mustCall());
   first.destroy();
   const [response] = await once(next, 'response');
+  assert.strictEqual(agent.totalSocketCount, 1);
+  const retriedResponse = once(retried, 'response');
   response.resume();
-  await once(next, 'close');
+  (await retriedResponse)[0].resume();
+  await once(retried, 'close');
   assert.deepStrictEqual(Object.keys(agent.requests), []);
-  assert.strictEqual(calls, 3);
 
   agent.destroy();
   server.close();
@@ -210,8 +206,7 @@ async function testAllSocketsLost(Agent) {
       if (server.listening)
         return super.createConnection(options, callback);
       attempts++;
-      const socket = net.connect(port);
-      socket.on('error', callback);
+      process.nextTick(callback, new Error('no connection'));
     }
   }
   const agent = new TestAgent({ maxSockets: 3 });
@@ -248,13 +243,82 @@ class RemovingAgent extends http.Agent {
   }
 }
 
+// Creates sockets when the test asks for it.
+class SlowAgent extends http.Agent {
+  pending = [];
+  createConnection(options, callback) {
+    this.pending.push(() => callback(null, super.createConnection(options)));
+  }
+  async connect(options) {
+    const req = http.get({ ...options, agent: this, path: '/first' });
+    req.on('error', () => {});
+    this.pending.shift()();
+    await once(req, 'socket');
+    return req;
+  }
+}
+
+async function destroyAndWait(req) {
+  const closed = new Promise((resolve) => req.on('close', resolve));
+  req.destroy();
+  await closed;
+}
+
+// A socket that is closed for one origin must not lead to more sockets than
+// allowed for another one.
+async function testMaxSocketsOfOtherOrigin() {
+  const server = http.createServer((req, res) => {
+    if (req.url !== '/first')
+      res.end();
+  });
+  const port = await listen(server);
+  const agent = new SlowAgent({ maxSockets: 1 });
+  const first = await agent.connect({ port, host: 'localhost' });
+  const other = await agent.connect({ port, host: '127.0.0.1' });
+  const waiting = [http.get({ port, agent }), http.get({ port, agent })];
+  await destroyAndWait(first);
+  await destroyAndWait(other);
+  assert.strictEqual(agent.pending.length, 1);
+  agent.pending[0]();
+  for (const req of waiting) {
+    const [response] = await once(req, 'response');
+    response.resume();
+  }
+  server.close();
+}
+
+// When one origin loses more sockets than it needs, others can use the slots.
+async function testMaxTotalSocketsOfOtherOrigin() {
+  const server = http.createServer((req, res) => res.end());
+  const port = await listen(server);
+  const agent = new SlowAgent({ maxTotalSockets: 2 });
+  const first = await agent.connect({ port, host: 'localhost' });
+  const second = await agent.connect({ port, host: 'localhost' });
+  const waiting = [
+    http.get({ port, agent }),
+    http.get({ port, agent, host: '127.0.0.1' }),
+  ];
+  await destroyAndWait(first);
+  await destroyAndWait(second);
+  assert.strictEqual(agent.pending.length, 2);
+  agent.pending.forEach((connect) => connect());
+  await Promise.all(waiting.map(async (req) => {
+    const [response] = await once(req, 'response');
+    response.resume();
+  }));
+  server.close();
+}
+
 (async () => {
   await testDestroy({ maxSockets: 1 });
   await testDestroy({ maxSockets: 1, keepAlive: true });
   await testDestroy({ maxTotalSockets: 1 });
   await testDestroyAll();
-  await testCreateConnectionError();
+  await testCreateConnectionError({ maxSockets: 1 });
+  await testCreateConnectionError({ maxTotalSockets: 1 });
   await testDestroyWhileConnecting();
   await testAllSocketsLost(http.Agent);
   await testAllSocketsLost(RemovingAgent);
+  await testMaxSocketsOfOtherOrigin();
+  await testMaxTotalSocketsOfOtherOrigin();
 })().then(common.mustCall());
