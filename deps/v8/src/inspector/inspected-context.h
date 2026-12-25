@@ -46,6 +46,9 @@ class InspectedContext {
   static int contextId(v8::Local<v8::Context>);
 
   v8::Local<v8::Context> context() const;
+  // True if the context was garbage collected, but the task that removes this
+  // object didn't run yet. |context()| is empty in that case.
+  bool isCollected() const { return m_context.IsEmpty(); }
   int contextId() const { return m_contextId; }
   int contextGroupId() const { return m_contextGroupId; }
   String16 origin() const { return m_origin; }
