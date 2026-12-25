@@ -8,8 +8,8 @@ on:
     branches: [ci/crash-builds-1]
 
 env:
-  FIXES: buffer-resize deserializer inspector-collected-context inspector-disconnect inspector-nested-object lazy-domexception spawn-stdio synthetic-module tls-busy-write vm-compile-function worker-crypto-job worker-heap-snapshot
-  NEW: synthetic-module inspector-nested-object inspector-collected-context
+  FIXES: buffer-resize deserializer inspector-collected-context inspector-disconnect inspector-nested-object inspector-snapshot-progress lazy-domexception spawn-stdio synthetic-module tls-busy-write vm-compile-function worker-crypto-job worker-heap-snapshot
+  NEW: synthetic-module inspector-nested-object inspector-collected-context inspector-snapshot-progress
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'
   CC: sccache clang-19
@@ -59,14 +59,14 @@ jobs:
           done
       - name: Build all fixes together
         run: |
-          for fix in $FIXES; do git apply "leak-patches/$fix.patch"; done
+          git apply leak-patches/all.patch
           ninja -C out/Release node
           cp out/Release/node "$RUNNER_TEMP/binaries/node-all"
           cp leak-patches/*.patch "$RUNNER_TEMP/binaries"
           cd "$RUNNER_TEMP/binaries" && sha256sum node-* *.patch | tee SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: crash-fix-binaries-3
+          name: crash-fix-binaries-4
           path: ${{ runner.temp }}/binaries
 
   asan:
@@ -93,12 +93,12 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           sudo apt-get install -y "libclang-rt-$CLANG_VERSION-dev"
-          for fix in $FIXES; do git apply "leak-patches/$fix.patch"; done
+          git apply leak-patches/all.patch
           ./configure --ninja --v8-enable-temporal-support --enable-asan
           ninja -C out/Release node
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: node-asan-fixed-3
+          name: node-asan-fixed-4
           path: out/Release/node
 
   test:
@@ -112,6 +112,7 @@ jobs:
           - { binary: synthetic-module, tests: "parallel/test-vm*" }
           - { binary: inspector-nested-object, tests: "parallel/test-inspector* sequential/test-inspector*" }
           - { binary: inspector-collected-context, tests: "parallel/test-inspector* sequential/test-inspector* parallel/test-debugger* sequential/test-debugger*" }
+          - { binary: inspector-snapshot-progress, tests: "parallel/test-inspector* sequential/test-inspector* parallel/test-heap* parallel/test-debugger*" }
           - { binary: all, tests: "parallel", run: "--run=0,4" }
           - { binary: all, tests: "parallel", run: "--run=1,4" }
           - { binary: all, tests: "parallel", run: "--run=2,4" }
@@ -128,7 +129,7 @@ jobs:
           allow-prereleases: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: crash-fix-binaries-3
+          name: crash-fix-binaries-4
           path: ${{ runner.temp }}/binaries
       - name: Prepare
         env:
@@ -139,7 +140,7 @@ jobs:
           cp "$RUNNER_TEMP/binaries/node-baseline" "$RUNNER_TEMP/baseline/node"
           chmod +x "$RUNNER_TEMP"/fixed/node "$RUNNER_TEMP"/baseline/node
           if [ "$BINARY" = all ]; then
-            for fix in $FIXES; do git apply "leak-patches/$fix.patch"; done
+            git apply leak-patches/all.patch
           else
             git apply "leak-patches/$BINARY.patch"
           fi

@@ -1,0 +1,1638 @@
+diff --git a/deps/v8/src/inspector/inspected-context.h b/deps/v8/src/inspector/inspected-context.h
+index e0e96af0d762..412d6d9c1765 100644
+--- a/deps/v8/src/inspector/inspected-context.h
++++ b/deps/v8/src/inspector/inspected-context.h
+@@ -46,6 +46,9 @@ class InspectedContext {
+   static int contextId(v8::Local<v8::Context>);
+ 
+   v8::Local<v8::Context> context() const;
++  // True if the context was garbage collected, but the task that removes this
++  // object didn't run yet. |context()| is empty in that case.
++  bool isCollected() const { return m_context.IsEmpty(); }
+   int contextId() const { return m_contextId; }
+   int contextGroupId() const { return m_contextGroupId; }
+   String16 origin() const { return m_origin; }
+diff --git a/deps/v8/src/inspector/v8-inspector-impl.cc b/deps/v8/src/inspector/v8-inspector-impl.cc
+index b299d9617a6b..503c0d6a91bc 100644
+--- a/deps/v8/src/inspector/v8-inspector-impl.cc
++++ b/deps/v8/src/inspector/v8-inspector-impl.cc
+@@ -261,6 +261,15 @@ void V8InspectorImpl::disconnect(V8InspectorSessionImpl* session) {
+ 
+ std::shared_ptr<InspectedContext> V8InspectorImpl::getContext(
+     int groupId, int contextId) const {
++  std::shared_ptr<InspectedContext> context =
++      findContextIncludingCollected(groupId, contextId);
++  if (!context || context->isCollected()) return nullptr;
++  return context;
++}
++
++std::shared_ptr<InspectedContext>
++V8InspectorImpl::findContextIncludingCollected(int groupId,
++                                               int contextId) const {
+   if (!groupId || !contextId) return nullptr;
+ 
+   auto contextGroupIt = m_contexts.find(groupId);
+@@ -341,7 +350,7 @@ void V8InspectorImpl::contextCollected(int groupId, int contextId) {
+   }
+ 
+   std::shared_ptr<InspectedContext> inspectedContext =
+-      getContext(groupId, contextId);
++      findContextIncludingCollected(groupId, contextId);
+   if (!inspectedContext) return;
+ 
+   forEachSession(groupId, [&inspectedContext](V8InspectorSessionImpl* session) {
+@@ -469,7 +478,7 @@ v8::MaybeLocal<v8::Context> V8InspectorImpl::exceptionMetaDataContext() {
+ 
+ void V8InspectorImpl::discardInspectedContext(int contextGroupId,
+                                               int contextId) {
+-  auto context = getContext(contextGroupId, contextId);
++  auto context = findContextIncludingCollected(contextGroupId, contextId);
+   if (!context) return;
+   m_uniqueIdToContextId.erase(context->uniqueId().pair());
+   m_contexts[contextGroupId]->erase(contextId);
+diff --git a/deps/v8/src/inspector/v8-inspector-impl.h b/deps/v8/src/inspector/v8-inspector-impl.h
+index 249fd3314244..9d5f8fa2f24c 100644
+--- a/deps/v8/src/inspector/v8-inspector-impl.h
++++ b/deps/v8/src/inspector/v8-inspector-impl.h
+@@ -139,6 +139,7 @@ class V8InspectorImpl : public V8Inspector {
+   void discardInspectedContext(int contextGroupId, int contextId);
+   void disconnect(V8InspectorSessionImpl*);
+   V8InspectorSessionImpl* sessionById(int contextGroupId, int sessionId);
++  // Doesn't return contexts that were already garbage collected.
+   std::shared_ptr<InspectedContext> getContext(int groupId,
+                                                int contextId) const;
+   std::shared_ptr<InspectedContext> getContext(int contextId) const;
+@@ -173,6 +174,8 @@ class V8InspectorImpl : public V8Inspector {
+   };
+ 
+  private:
++  std::shared_ptr<InspectedContext> findContextIncludingCollected(
++      int groupId, int contextId) const;
+   V8InspectorSessionImpl* connectImpl(int contextGroupId,
+                                       V8Inspector::ManagedChannel*,
+                                       StringView state, ClientTrustLevel,
+diff --git a/deps/v8/src/inspector/v8-inspector-session-impl.cc b/deps/v8/src/inspector/v8-inspector-session-impl.cc
+index c77a6b3868a6..c855f23168cc 100644
+--- a/deps/v8/src/inspector/v8-inspector-session-impl.cc
++++ b/deps/v8/src/inspector/v8-inspector-session-impl.cc
+@@ -188,18 +188,30 @@ protocol::DictionaryValue* V8InspectorSessionImpl::agentState(
+ }
+ 
+ std::unique_ptr<StringBuffer> V8InspectorSessionImpl::serializeForFrontend(
+-    std::unique_ptr<protocol::Serializable> message) {
++    std::unique_ptr<protocol::Serializable> message,
++    std::optional<int> callId) {
+   std::vector<uint8_t> cbor = message->Serialize();
+   DCHECK(CheckCBORMessage(SpanFrom(cbor)).ok());
+   if (use_binary_protocol_) return StringBufferFrom(std::move(cbor));
+   std::vector<uint8_t> json;
+-  CHECK(ConvertCBORToJSON(SpanFrom(cbor), &json).ok());
++  v8_crdtp::Status status = ConvertCBORToJSON(SpanFrom(cbor), &json);
++  if (status.error == v8_crdtp::Error::CBOR_STACK_LIMIT_EXCEEDED &&
++      callId.has_value()) {
++    return serializeForFrontend(
++        v8_crdtp::CreateErrorResponse(
++            callId.value(), v8_crdtp::DispatchResponse::ServerError(
++                                "Failed to convert response to JSON: " +
++                                status.ToASCIIString())),
++        std::nullopt);
++  }
++  CHECK(status.ok());
+   return StringBufferFrom(std::move(json));
+ }
+ 
+ void V8InspectorSessionImpl::SendProtocolResponse(
+     int callId, std::unique_ptr<protocol::Serializable> message) {
+-  m_channel->sendResponse(callId, serializeForFrontend(std::move(message)));
++  m_channel->sendResponse(callId,
++                          serializeForFrontend(std::move(message), callId));
+ }
+ 
+ void V8InspectorSessionImpl::SendProtocolNotification(
+diff --git a/deps/v8/src/inspector/v8-inspector-session-impl.h b/deps/v8/src/inspector/v8-inspector-session-impl.h
+index 4a268be73022..0e41a473be8e 100644
+--- a/deps/v8/src/inspector/v8-inspector-session-impl.h
++++ b/deps/v8/src/inspector/v8-inspector-session-impl.h
+@@ -6,6 +6,7 @@
+ #define V8_INSPECTOR_V8_INSPECTOR_SESSION_IMPL_H_
+ 
+ #include <memory>
++#include <optional>
+ #include <vector>
+ 
+ #include "include/cppgc/macros.h"
+@@ -153,7 +154,8 @@ class V8InspectorSessionImpl : public V8InspectorSession,
+   void FlushProtocolNotifications() override;
+ 
+   std::unique_ptr<StringBuffer> serializeForFrontend(
+-      std::unique_ptr<protocol::Serializable> message);
++      std::unique_ptr<protocol::Serializable> message,
++      std::optional<int> callId = std::nullopt);
+   int m_contextGroupId;
+   int m_sessionId;
+   V8InspectorImpl* m_inspector;
+diff --git a/deps/v8/src/inspector/v8-runtime-agent-impl.cc b/deps/v8/src/inspector/v8-runtime-agent-impl.cc
+index 7bc03f24bbb5..08be556ef0e4 100644
+--- a/deps/v8/src/inspector/v8-runtime-agent-impl.cc
++++ b/deps/v8/src/inspector/v8-runtime-agent-impl.cc
+@@ -1058,6 +1058,7 @@ void V8RuntimeAgentImpl::bindingCallback(
+ 
+ void V8RuntimeAgentImpl::addBinding(InspectedContext* context,
+                                     const String16& name) {
++  if (context->isCollected()) return;
+   int contextId = context->contextId();
+   auto it = m_activeBindings.find(name);
+   if (it != m_activeBindings.end() && it->second.count(contextId)) {
+diff --git a/deps/v8/test/inspector/regress/regress-590989971-expected.txt b/deps/v8/test/inspector/regress/regress-590989971-expected.txt
+new file mode 100644
+index 000000000000..bcce4ecb669d
+--- /dev/null
++++ b/deps/v8/test/inspector/regress/regress-590989971-expected.txt
+@@ -0,0 +1,4 @@
++Tests that serializing deeply nested objects returns an error instead of crashing.
++deep 200: error -32000: Failed to convert response to JSON: CBOR: stack limit exceeded at position <pos>
++returnByValue 350: error -32000: Failed to convert response to JSON: CBOR: stack limit exceeded at position <pos>
++deep 90: ok
+diff --git a/deps/v8/test/inspector/regress/regress-590989971.js b/deps/v8/test/inspector/regress/regress-590989971.js
+new file mode 100644
+index 000000000000..3b9eff2e8780
+--- /dev/null
++++ b/deps/v8/test/inspector/regress/regress-590989971.js
+@@ -0,0 +1,49 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++const {Protocol} = InspectorTest.start(
++    'Tests that serializing deeply nested objects returns an error instead of crashing.');
++
++function makeNestedObjectExpression(depth) {
++  return `(() => {
++    const root = {};
++    let object = root;
++    for (let i = 0; i < ${depth}; i++) object = object.next = {i};
++    return root;
++  })()`;
++}
++
++function logResult(label, response) {
++  if (response.error) {
++    const message = response.error.message.replace(
++        /at position \d+/, 'at position <pos>');
++    InspectorTest.log(`${label}: error ${response.error.code}: ${message}`);
++  } else {
++    InspectorTest.log(`${label}: ok`);
++  }
++}
++
++(async () => {
++  // CBOR-to-JSON conversion enforces a 300-level nesting limit (kStackLimit).
++  // Deep serialization emits 3 CBOR containers per JS object level (the
++  // {type, value} map, the value array, and the [key, value] entry array), so
++  // 200 levels exceed the 300-level limit.
++  logResult('deep 200', await Protocol.Runtime.evaluate({
++    expression: makeNestedObjectExpression(200),
++    serializationOptions: {serialization: 'deep'},
++  }));
++  // returnByValue emits 1 CBOR map per JS object level, so 350 levels exceed
++  // the 300-level limit.
++  logResult('returnByValue 350', await Protocol.Runtime.evaluate({
++    expression: makeNestedObjectExpression(350),
++    returnByValue: true,
++  }));
++  // 90 levels produce ~270 CBOR containers, which stays within the 300-level
++  // limit.
++  logResult('deep 90', await Protocol.Runtime.evaluate({
++    expression: makeNestedObjectExpression(90),
++    serializationOptions: {serialization: 'deep'},
++  }));
++  InspectorTest.completeTest();
++})();
+diff --git a/doc/api/inspector.md b/doc/api/inspector.md
+index e201b978bfb6..473719bd038e 100644
+--- a/doc/api/inspector.md
++++ b/doc/api/inspector.md
+@@ -347,9 +347,11 @@ by V8. Chrome DevTools Protocol domain provides an interface for interacting
+ with one of the runtime agents used to inspect the application state and listen
+ to the run-time events.
+ 
+-You can not set `reportProgress` to `true` when sending a
++If `reportProgress` is set to `true` when sending a
+ `HeapProfiler.takeHeapSnapshot` or `HeapProfiler.stopTrackingHeapObjects`
+-command to V8.
++command to V8, the `HeapProfiler.reportHeapSnapshotProgress` notifications are
++emitted after the snapshot was created, because no JavaScript can run while V8
++iterates over the heap.
+ 
+ #### Example usage
+ 
+diff --git a/lib/internal/child_process.js b/lib/internal/child_process.js
+index 56a772de3717..6d37f9902a35 100644
+--- a/lib/internal/child_process.js
++++ b/lib/internal/child_process.js
+@@ -1105,10 +1105,13 @@ function getValidStdio(stdio, sync) {
+         fd: i,
+       });
+     } else if (typeof stdio === 'number' || typeof stdio.fd === 'number') {
+-      ArrayPrototypePush(acc, {
+-        type: 'fd',
+-        fd: typeof stdio === 'number' ? stdio : stdio.fd,
+-      });
++      const fd = typeof stdio === 'number' ? stdio : stdio.fd;
++      if (fd !== (fd | 0)) {
++        // File descriptors are 32-bit integers.
++        cleanup();
++        throw new ERR_INVALID_ARG_VALUE('stdio', stdio);
++      }
++      ArrayPrototypePush(acc, { type: 'fd', fd });
+     } else if (getHandleWrapType(stdio) || getHandleWrapType(stdio.handle) ||
+                getHandleWrapType(stdio._handle)) {
+       const handle = getHandleWrapType(stdio) ?
+diff --git a/lib/internal/vm/module.js b/lib/internal/vm/module.js
+index 5701671a99f3..b360f61f3061 100644
+--- a/lib/internal/vm/module.js
++++ b/lib/internal/vm/module.js
+@@ -3,10 +3,9 @@
+ const {
+   Array,
+   ArrayIsArray,
+-  ArrayPrototypeForEach,
+   ArrayPrototypeIndexOf,
+   ArrayPrototypeMap,
+-  ArrayPrototypeSome,
++  ArrayPrototypePush,
+   FunctionPrototypeCall,
+   ObjectDefineProperty,
+   ObjectFreeze,
+@@ -458,19 +457,27 @@ class SourceTextModule extends Module {
+ 
+ class SyntheticModule extends Module {
+   constructor(exportNames, evaluateCallback, options = kEmptyObject) {
+-    if (!ArrayIsArray(exportNames) ||
+-      ArrayPrototypeSome(exportNames, (e) => typeof e !== 'string')) {
++    if (!ArrayIsArray(exportNames)) {
+       throw new ERR_INVALID_ARG_TYPE('exportNames',
+                                      'Array of unique strings',
+                                      exportNames);
+-    } else {
+-      ArrayPrototypeForEach(exportNames, (name, i) => {
+-        if (ArrayPrototypeIndexOf(exportNames, name, i + 1) !== -1) {
+-          throw new ERR_INVALID_ARG_VALUE(`exportNames.${name}`,
+-                                          name,
+-                                          'is duplicated');
+-        }
+-      });
++    }
++    // Use a loop to also reject holes, and a copy so that getters can't return
++    // something else later.
++    const syntheticExportNames = [];
++    for (let i = 0; i < exportNames.length; i++) {
++      const name = exportNames[i];
++      if (typeof name !== 'string') {
++        throw new ERR_INVALID_ARG_TYPE('exportNames',
++                                       'Array of unique strings',
++                                       exportNames);
++      }
++      if (ArrayPrototypeIndexOf(syntheticExportNames, name) !== -1) {
++        throw new ERR_INVALID_ARG_VALUE(`exportNames.${name}`,
++                                        name,
++                                        'is duplicated');
++      }
++      ArrayPrototypePush(syntheticExportNames, name);
+     }
+     validateFunction(evaluateCallback, 'evaluateCallback');
+ 
+@@ -479,7 +486,7 @@ class SyntheticModule extends Module {
+     const { context, identifier } = options;
+ 
+     super({
+-      syntheticExportNames: exportNames,
++      syntheticExportNames,
+       syntheticEvaluationSteps: evaluateCallback,
+       context,
+       identifier,
+diff --git a/src/crypto/crypto_keygen.h b/src/crypto/crypto_keygen.h
+index f377568c7e04..07c9f9eb5c6f 100644
+--- a/src/crypto/crypto_keygen.h
++++ b/src/crypto/crypto_keygen.h
+@@ -138,6 +138,8 @@ class KeyGenJob final : public CryptoJob<KeyGenTraits> {
+       if (encoded.ToLocal(result)) {
+         *err = Undefined(env->isolate());
+       } else {
++        if (CryptoJob<KeyGenTraits>::IsTerminating(env, try_catch))
++          return v8::Nothing<void>();
+         CHECK(try_catch.HasCaught());
+         CHECK(try_catch.CanContinue());
+         *result = Undefined(env->isolate());
+diff --git a/src/crypto/crypto_tls.cc b/src/crypto/crypto_tls.cc
+index 466fa8784082..0061ae977ed4 100644
+--- a/src/crypto/crypto_tls.cc
++++ b/src/crypto/crypto_tls.cc
+@@ -1185,7 +1185,7 @@ int TLSWrap::DoWrite(WriteWrap* w,
+   // defer reentrant write calls:
+   if (in_ssl_library_call()) {
+     Debug(this, "Deferring write issued from the SSL library's stack");
+-    CHECK(!current_write_);
++    if (current_write_) return UV_EBUSY;
+     current_write_.reset(w->GetAsyncWrap());
+ 
+     if (length > 0) {
+@@ -1227,7 +1227,7 @@ int TLSWrap::DoWrite(WriteWrap* w,
+     if (cycle_depth_ == 0) ClearOut();
+     if (BIO_pending(enc_out_) == 0) {
+       Debug(this, "No pending encrypted output, writing to underlying stream");
+-      CHECK(!current_empty_write_);
++      if (current_empty_write_) return UV_EBUSY;
+       current_empty_write_.reset(w->GetAsyncWrap());
+       StreamWriteResult res =
+           underlying_stream()->Write(bufs, count, send_handle);
+@@ -1241,8 +1241,10 @@ int TLSWrap::DoWrite(WriteWrap* w,
+     }
+   }
+ 
+-  // Store the current write wrap
+-  CHECK(!current_write_);
++  // Store the current write wrap. There can already be one if two streams write
++  // to this one, for example when the socket is used after it was passed to
++  // another TLS socket.
++  if (current_write_) return UV_EBUSY;
+   current_write_.reset(w->GetAsyncWrap());
+ 
+   // Write encrypted data to underlying stream and call Done().
+diff --git a/src/crypto/crypto_util.h b/src/crypto/crypto_util.h
+index db06010b04c6..9d0af01c0ee1 100644
+--- a/src/crypto/crypto_util.h
++++ b/src/crypto/crypto_util.h
+@@ -350,6 +350,8 @@ class CryptoJob : public AsyncWrap, public ThreadPoolWork {
+       {
+         node::errors::TryCatchScope try_catch(env);
+         if (ptr->ToResult(&err, &result).IsNothing()) {
++          // The worker is being terminated, nobody is waiting for the result.
++          if (IsTerminating(env, try_catch)) return;
+           CHECK(try_catch.HasCaught());
+           CHECK(try_catch.CanContinue());
+           err = try_catch.Exception();
+@@ -366,6 +368,7 @@ class CryptoJob : public AsyncWrap, public ThreadPoolWork {
+       {
+         node::errors::TryCatchScope try_catch(env);
+         if (!ToWebCryptoJobResult(env, result).ToLocal(&webcrypto_result)) {
++          if (IsTerminating(env, try_catch)) return;
+           CHECK(try_catch.HasCaught());
+           CHECK(try_catch.CanContinue());
+           ptr->RejectWebCrypto(try_catch.Exception());
+@@ -393,6 +396,7 @@ class CryptoJob : public AsyncWrap, public ThreadPoolWork {
+       // thrown and we should have caught it. Otherwise, args[0] and args[1]
+       // both should have been set to a value, even if the value is undefined.
+       if (ptr->ToResult(&args[0], &args[1]).IsNothing()) {
++        if (IsTerminating(env, try_catch)) return;
+         CHECK(try_catch.HasCaught());
+         CHECK(try_catch.CanContinue());
+         exception = try_catch.Exception();
+@@ -411,6 +415,13 @@ class CryptoJob : public AsyncWrap, public ThreadPoolWork {
+   virtual v8::Maybe<void> ToResult(v8::Local<v8::Value>* err,
+                                    v8::Local<v8::Value>* result) = 0;
+ 
++  // Whether creating the result failed because the execution of JavaScript is
++  // being terminated, for example by worker.terminate(). There is no exception
++  // to report in that case.
++  static bool IsTerminating(Environment* env, const v8::TryCatch& try_catch) {
++    return !try_catch.CanContinue() || !env->can_call_into_js();
++  }
++
+   CryptoJobMode mode() const { return mode_; }
+ 
+   CryptoErrorStore* errors() { return &errors_; }
+diff --git a/src/heap_utils.cc b/src/heap_utils.cc
+index fa9a9463d7e6..f7ccdb231c9a 100644
+--- a/src/heap_utils.cc
++++ b/src/heap_utils.cc
+@@ -7,6 +7,10 @@
+ #include "stream_base-inl.h"
+ #include "util-inl.h"
+ 
++#include <optional>
++#include <string>
++#include <vector>
++
+ // Copied from https://github.com/nodejs/node/blob/b07dc4d19fdbc15b4f76557dc45b3ce3a43ad0c3/src/util.cc#L36-L41.
+ #ifdef _WIN32
+ #include <io.h>  // _S_IREAD _S_IWRITE
+@@ -285,6 +289,16 @@ class HeapSnapshotStream : public AsyncWrap,
+     StreamBase::AttachToObject(GetObject());
+   }
+ 
++  HeapSnapshotStream(Environment* env,
++                     SerializedHeapSnapshot&& snapshot,
++                     Local<Object> obj)
++      : AsyncWrap(env, obj, AsyncWrap::PROVIDER_HEAPSNAPSHOT),
++        StreamBase(env),
++        serialized_snapshot_(std::move(snapshot)) {
++    MakeWeak();
++    StreamBase::AttachToObject(GetObject());
++  }
++
+   ~HeapSnapshotStream() override {}
+ 
+   int GetChunkSize() override {
+@@ -294,6 +308,7 @@ class HeapSnapshotStream : public AsyncWrap,
+   void EndOfStream() override {
+     EmitRead(UV_EOF);
+     snapshot_.reset();
++    serialized_snapshot_.reset();
+   }
+ 
+   WriteResult WriteAsciiChunk(char* data, int size) override {
+@@ -312,6 +327,17 @@ class HeapSnapshotStream : public AsyncWrap,
+   }
+ 
+   int ReadStart() override {
++    if (serialized_snapshot_.has_value()) {
++      SerializedHeapSnapshot chunks = std::move(*serialized_snapshot_);
++      serialized_snapshot_->clear();
++      for (std::string& chunk : chunks) {
++        WriteAsciiChunk(chunk.data(), static_cast<int>(chunk.size()));
++        // Release the memory early, the chunk was copied.
++        chunk = std::string();
++      }
++      EndOfStream();
++      return 0;
++    }
+     CHECK_NE(snapshot_, nullptr);
+     snapshot_->Serialize(this, HeapSnapshot::kJSON);
+     return 0;
+@@ -332,8 +358,10 @@ class HeapSnapshotStream : public AsyncWrap,
+     UNREACHABLE();
+   }
+ 
+-  bool IsAlive() override { return snapshot_ != nullptr; }
+-  bool IsClosing() override { return snapshot_ == nullptr; }
++  bool IsAlive() override {
++    return snapshot_ != nullptr || serialized_snapshot_.has_value();
++  }
++  bool IsClosing() override { return !IsAlive(); }
+   AsyncWrap* GetAsyncWrap() override { return this; }
+ 
+   void MemoryInfo(MemoryTracker* tracker) const override {
+@@ -341,6 +369,13 @@ class HeapSnapshotStream : public AsyncWrap,
+       tracker->TrackFieldWithSize(
+           "snapshot", sizeof(*snapshot_), "HeapSnapshot");
+     }
++    if (serialized_snapshot_.has_value()) {
++      size_t size = 0;
++      for (const std::string& chunk : *serialized_snapshot_)
++        size += chunk.capacity();
++      tracker->TrackFieldWithSize(
++          "serialized_snapshot", size, "SerializedHeapSnapshot");
++    }
+   }
+ 
+   SET_MEMORY_INFO_NAME(HeapSnapshotStream)
+@@ -348,6 +383,22 @@ class HeapSnapshotStream : public AsyncWrap,
+ 
+  private:
+   HeapSnapshotPointer snapshot_;
++  std::optional<SerializedHeapSnapshot> serialized_snapshot_;
++};
++
++class SerializedHeapSnapshotOutputStream : public v8::OutputStream {
++ public:
++  int GetChunkSize() override { return 65536; }
++  void EndOfStream() override {}
++  WriteResult WriteAsciiChunk(char* data, int size) override {
++    chunks_.emplace_back(data, size);
++    return kContinue;
++  }
++
++  SerializedHeapSnapshot Release() { return std::move(chunks_); }
++
++ private:
++  SerializedHeapSnapshot chunks_;
+ };
+ 
+ inline void TakeSnapshot(Environment* env,
+@@ -399,8 +450,16 @@ void DeleteHeapSnapshot(const HeapSnapshot* snapshot) {
+   const_cast<HeapSnapshot*>(snapshot)->Delete();
+ }
+ 
+-BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
+-    Environment* env, HeapSnapshotPointer&& snapshot) {
++SerializedHeapSnapshot SerializeHeapSnapshot(HeapSnapshotPointer&& snapshot) {
++  HeapSnapshotPointer owned = std::move(snapshot);
++  SerializedHeapSnapshotOutputStream stream;
++  owned->Serialize(&stream, HeapSnapshot::kJSON);
++  return stream.Release();
++}
++
++template <typename Snapshot>
++static BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStreamImpl(
++    Environment* env, Snapshot&& snapshot) {
+   HandleScope scope(env->isolate());
+ 
+   if (env->streambaseoutputstream_constructor_template().IsEmpty()) {
+@@ -424,6 +483,16 @@ BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
+   return MakeBaseObject<HeapSnapshotStream>(env, std::move(snapshot), obj);
+ }
+ 
++BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
++    Environment* env, HeapSnapshotPointer&& snapshot) {
++  return CreateHeapSnapshotStreamImpl(env, std::move(snapshot));
++}
++
++BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
++    Environment* env, SerializedHeapSnapshot&& snapshot) {
++  return CreateHeapSnapshotStreamImpl(env, std::move(snapshot));
++}
++
+ HeapProfiler::HeapSnapshotOptions GetHeapSnapshotOptions(
+     Local<Value> options_value) {
+   CHECK(options_value->IsUint8Array());
+diff --git a/src/inspector_js_api.cc b/src/inspector_js_api.cc
+index 87fc44b4c448..074a3ed8c411 100644
+--- a/src/inspector_js_api.cc
++++ b/src/inspector_js_api.cc
+@@ -12,6 +12,7 @@
+ #include "v8-inspector.h"
+ #include "v8.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <string>
+ #include <string_view>
+@@ -101,7 +102,21 @@ class JSBindingsConnection : public BaseObject {
+   }
+ 
+   void SendMessageToFrontend(const v8_inspector::StringView& message) {
+-    if (in_gc_ || delivering_ || !pending_messages_.empty()) {
++    // The session was disconnected but is not destroyed yet.
++    if (destroying_session_) return;
++    // The progress of a heap snapshot is reported while V8 iterates over the
++    // heap. Calling JavaScript would modify the heap, so deliver the progress
++    // together with the next message, which is sent when V8 is done.
++    const bool in_heap_snapshot = IsHeapSnapshotProgress(message);
++    if (has_pending_progress_ && !in_heap_snapshot && !in_gc_ && !delivering_) {
++      session_use_count_++;
++      FlushPendingMessages();
++      session_use_count_--;
++      if (destroying_session_) return;
++    }
++    if (in_heap_snapshot) has_pending_progress_ = true;
++    if (in_gc_ || in_heap_snapshot || delivering_ ||
++        !pending_messages_.empty()) {
+       pending_messages_.emplace_back(
+           message.is8Bit()
+               ? std::u16string(message.characters8(),
+@@ -117,7 +132,21 @@ class JSBindingsConnection : public BaseObject {
+     Local<Value> argument;
+     if (!ToV8Value(env()->context(), message, isolate).ToLocal(&argument))
+       return;
++    session_use_count_++;
+     OnMessage(argument);
++    session_use_count_--;
++  }
++
++  static bool IsHeapSnapshotProgress(const v8_inspector::StringView& message) {
++    static constexpr std::string_view kPrefix =
++        "{\"method\":\"HeapProfiler.reportHeapSnapshotProgress\"";
++    if (message.length() < kPrefix.size()) return false;
++    return message.is8Bit() ? std::equal(kPrefix.begin(),
++                                         kPrefix.end(),
++                                         message.characters8())
++                            : std::equal(kPrefix.begin(),
++                                         kPrefix.end(),
++                                         message.characters16());
+   }
+ 
+   void OnMessage(Local<Value> value) {
+@@ -137,6 +166,7 @@ class JSBindingsConnection : public BaseObject {
+ 
+   void FlushPendingMessages() {
+     flush_scheduled_ = false;
++    has_pending_progress_ = false;
+     if (pending_messages_.empty()) return;
+     Isolate* isolate = env()->isolate();
+     HandleScope handle_scope(isolate);
+@@ -193,6 +223,17 @@ class JSBindingsConnection : public BaseObject {
+   // See https://github.com/nodejs/node/pull/46942
+   void Disconnect() {
+     BaseObjectPtr<JSBindingsConnection> strong_ref{this};
++    if (session_ && session_use_count_ > 0) {
++      // Called by JavaScript that was called by the inspector, for example in
++      // the handler of a notification. The inspector continues to use the
++      // session when that JavaScript returns, so destroy it later.
++      destroying_session_ = true;
++      env()->SetImmediate(
++          [session = std::move(session_)](Environment* env) mutable {
++            session.reset();
++          },
++          CallbackFlags::kUnrefed);
++    }
+     session_.reset();
+     Detach();
+   }
+@@ -209,8 +250,12 @@ class JSBindingsConnection : public BaseObject {
+     CHECK(info[0]->IsString());
+ 
+     if (session->session_) {
+-      session->session_->Dispatch(
++      BaseObjectPtr<JSBindingsConnection> strong_ref{session};
++      InspectorSession* inspector_session = session->session_.get();
++      session->session_use_count_++;
++      inspector_session->Dispatch(
+           ToInspectorString(info.GetIsolate(), info[0])->string());
++      session->session_use_count_--;
+     }
+   }
+ 
+@@ -234,6 +279,10 @@ class JSBindingsConnection : public BaseObject {
+   bool in_gc_ = false;
+   bool delivering_ = false;
+   bool flush_scheduled_ = false;
++  // Number of calls on the stack that need the session to stay alive.
++  int session_use_count_ = 0;
++  bool destroying_session_ = false;
++  bool has_pending_progress_ = false;
+ };
+ 
+ static bool InspectorEnabled(Environment* env) {
+diff --git a/src/node_buffer.cc b/src/node_buffer.cc
+index 3b556e289c75..bf56146e2ea6 100644
+--- a/src/node_buffer.cc
++++ b/src/node_buffer.cc
+@@ -569,19 +569,22 @@ void StringSlice(const FunctionCallbackInfo<Value>& args) {
+   Isolate* isolate = env->isolate();
+ 
+   THROW_AND_RETURN_UNLESS_BUFFER(env, args[0]);
+-  ArrayBufferViewContents<char> buffer(args[0]);
+-
+-  auto buffer_length = buffer.length();
+-  const char* data_ptr = buffer.data();
+-
+   Local<ArrayBufferView> view = args[0].As<ArrayBufferView>();
+ 
+-  if (buffer_length == 0) return args.GetReturnValue().SetEmptyString();
++  if (view->ByteLength() == 0) return args.GetReturnValue().SetEmptyString();
+ 
++  // Converting the arguments can run user code that resizes or detaches the
++  // buffer, so its data and length must only be read afterwards.
+   size_t start = 0;
+   size_t end = 0;
+   THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[1], 0, &start));
+-  THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[2], buffer_length, &end));
++  THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[2], 0, &end));
++
++  ArrayBufferViewContents<char> buffer(view);
++  const size_t buffer_length = buffer.length();
++  const char* data_ptr = buffer.data();
++  if (args[2]->IsUndefined()) end = buffer_length;
++
+   if (end <= start) return args.GetReturnValue().SetEmptyString();
+   THROW_AND_RETURN_IF_OOB(Just(end <= buffer_length));
+   size_t length = end - start;
+@@ -682,13 +685,22 @@ void Fill(const FunctionCallbackInfo<Value>& args) {
+   Local<Context> ctx = env->context();
+ 
+   THROW_AND_RETURN_UNLESS_BUFFER(env, args[0]);
+-  SPREAD_BUFFER_ARG(args[0], ts_obj);
+ 
++  // Converting the arguments can run user code that resizes or detaches the
++  // buffer, so its data and length must only be read afterwards.
+   size_t start = 0;
+   THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[2], 0, &start));
+   size_t end;
+   THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[3], 0, &end));
+ 
++  // Coerce everything that's not a buffer or a string.
++  const bool fill_with_number =
++      !Buffer::HasInstance(args[1]) && !args[1]->IsString();
++  uint32_t val = 0;
++  if (fill_with_number && !args[1]->Uint32Value(ctx).To(&val)) return;
++
++  SPREAD_BUFFER_ARG(args[0], ts_obj);
++
+   size_t fill_length = end - start;
+   Local<String> str_obj;
+   size_t str_length;
+@@ -707,10 +719,7 @@ void Fill(const FunctionCallbackInfo<Value>& args) {
+     goto start_fill;
+   }
+ 
+-  // Then coerce everything that's not a string.
+-  if (!args[1]->IsString()) {
+-    uint32_t val;
+-    if (!args[1]->Uint32Value(ctx).To(&val)) return;
++  if (fill_with_number) {
+     int value = val & 255;
+     memset(ts_obj_data + start, value, fill_length);
+     return;
+@@ -783,8 +792,6 @@ void StringWrite(const FunctionCallbackInfo<Value>& args) {
+   Environment* env = Environment::GetCurrent(args);
+ 
+   THROW_AND_RETURN_UNLESS_BUFFER(env, args[0]);
+-  SPREAD_BUFFER_ARG(args[0], ts_obj);
+-
+   THROW_AND_RETURN_IF_NOT_STRING(env, args[1], "argument");
+ 
+   Local<String> str;
+@@ -795,15 +802,18 @@ void StringWrite(const FunctionCallbackInfo<Value>& args) {
+   size_t offset = 0;
+   size_t max_length = 0;
+ 
++  // Converting the arguments can run user code that resizes or detaches the
++  // buffer, so its data and length must only be read afterwards.
+   THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[2], 0, &offset));
++  THROW_AND_RETURN_IF_OOB(ParseArrayIndex(
++      env, args[3], std::numeric_limits<size_t>::max(), &max_length));
++
++  SPREAD_BUFFER_ARG(args[0], ts_obj);
+   if (offset > ts_obj_length) {
+     return node::THROW_ERR_BUFFER_OUT_OF_BOUNDS(
+         env, "\"offset\" is outside of buffer bounds");
+   }
+ 
+-  THROW_AND_RETURN_IF_OOB(
+-      ParseArrayIndex(env, args[3], ts_obj_length - offset, &max_length));
+-
+   max_length = std::min(ts_obj_length - offset, max_length);
+ 
+   if (ts_obj_buffer->IsImmutable()) [[unlikely]] {
+@@ -2104,8 +2114,6 @@ void SlowWriteString(const FunctionCallbackInfo<Value>& args) {
+   Environment* env = Environment::GetCurrent(args);
+ 
+   THROW_AND_RETURN_UNLESS_BUFFER(env, args[0]);
+-  SPREAD_BUFFER_ARG(args[0], ts_obj);
+-
+   THROW_AND_RETURN_IF_NOT_STRING(env, args[1], "argument");
+ 
+   Local<String> str;
+@@ -2116,15 +2124,18 @@ void SlowWriteString(const FunctionCallbackInfo<Value>& args) {
+   size_t offset = 0;
+   size_t max_length = 0;
+ 
++  // Converting the arguments can run user code that resizes or detaches the
++  // buffer, so its data and length must only be read afterwards.
+   THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[2], 0, &offset));
++  THROW_AND_RETURN_IF_OOB(ParseArrayIndex(
++      env, args[3], std::numeric_limits<size_t>::max(), &max_length));
++
++  SPREAD_BUFFER_ARG(args[0], ts_obj);
+   if (offset > ts_obj_length) {
+     return node::THROW_ERR_BUFFER_OUT_OF_BOUNDS(
+         env, "\"offset\" is outside of buffer bounds");
+   }
+ 
+-  THROW_AND_RETURN_IF_OOB(
+-      ParseArrayIndex(env, args[3], ts_obj_length - offset, &max_length));
+-
+   max_length = std::min(ts_obj_length - offset, max_length);
+ 
+   if (ts_obj_buffer->IsImmutable()) [[unlikely]] {
+diff --git a/src/node_contextify.cc b/src/node_contextify.cc
+index eda58ee2e64e..33eaa83c9fc7 100644
+--- a/src/node_contextify.cc
++++ b/src/node_contextify.cc
+@@ -1540,7 +1540,15 @@ MaybeLocal<Object> ContextifyFunction::CompileFunctionAndCacheResult(
+ 
+   Local<Function> fn;
+   if (!maybe_fn.ToLocal(&fn)) {
+-    CHECK(try_catch.HasCaught());
++    if (!try_catch.HasCaught()) {
++      // V8 doesn't throw if a parameter is not an identifier or if a context
++      // extension can't be used.
++      THROW_ERR_INVALID_ARG_VALUE(
++          env,
++          "The function could not be compiled because of an invalid parameter "
++          "name or context extension");
++      return {};
++    }
+     if (!try_catch.HasTerminated()) {
+       errors::DecorateErrorStack(env, try_catch);
+     }
+diff --git a/src/node_internals.h b/src/node_internals.h
+index 7025ec21c4b6..78ee60532a21 100644
+--- a/src/node_internals.h
++++ b/src/node_internals.h
+@@ -505,6 +505,14 @@ using HeapSnapshotPointer =
+ 
+ BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
+     Environment* env, HeapSnapshotPointer&& snapshot);
++
++// The JSON representation of a heap snapshot, in chunks. A v8::HeapSnapshot
++// belongs to its isolate and must not be used by other threads or after the
++// isolate was disposed. This can be passed to another thread instead.
++using SerializedHeapSnapshot = std::vector<std::string>;
++SerializedHeapSnapshot SerializeHeapSnapshot(HeapSnapshotPointer&& snapshot);
++BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
++    Environment* env, SerializedHeapSnapshot&& snapshot);
+ }  // namespace heap
+ 
+ node_module napi_module_to_node_module(const napi_module* mod);
+diff --git a/src/node_messaging.cc b/src/node_messaging.cc
+index c412659ed12a..575319be9496 100644
+--- a/src/node_messaging.cc
++++ b/src/node_messaging.cc
+@@ -1687,7 +1687,10 @@ static void BroadcastChannel(const FunctionCallbackInfo<Value>& args) {
+ 
+ static void ExposeLazyDOMExceptionPropertyGetter(
+     Local<v8::Name> name, const v8::PropertyCallbackInfo<Value>& info) {
+-  auto context = info.GetIsolate()->GetCurrentContext();
++  // The property can be read from another context, for example when globalThis
++  // is the sandbox of a vm context. That one may still be initializing.
++  Local<Context> context =
++      info.Holder()->GetCreationContextChecked(info.GetIsolate());
+   Local<Function> domexception;
+   if (!GetDOMException(context).ToLocal(&domexception)) {
+     // V8 will have scheduled an error to be thrown.
+diff --git a/src/node_serdes.cc b/src/node_serdes.cc
+index 6a2f11e067a2..523d6f3cd981 100644
+--- a/src/node_serdes.cc
++++ b/src/node_serdes.cc
+@@ -9,6 +9,9 @@ namespace node {
+ 
+ using v8::Array;
+ using v8::ArrayBuffer;
++using v8::ArrayBufferView;
++using v8::BackingStore;
++using v8::BackingStoreInitializationMode;
+ using v8::Context;
+ using v8::Function;
+ using v8::FunctionCallbackInfo;
+@@ -68,7 +71,10 @@ class DeserializerContext : public BaseObject,
+  public:
+   DeserializerContext(Environment* env,
+                       Local<Object> wrap,
+-                      Local<Value> buffer);
++                      Local<ArrayBufferView> buffer,
++                      std::shared_ptr<BackingStore> backing_store,
++                      const uint8_t* data,
++                      size_t length);
+ 
+   ~DeserializerContext() override = default;
+ 
+@@ -89,7 +95,9 @@ class DeserializerContext : public BaseObject,
+   SET_SELF_SIZE(DeserializerContext)
+ 
+  private:
+-  const uint8_t* data_;
++  // Keeps the memory that is read by deserializer_ alive.
++  const std::shared_ptr<BackingStore> backing_store_;
++  const uint8_t* const data_;
+   const size_t length_;
+ 
+   ValueDeserializer deserializer_;
+@@ -287,12 +295,17 @@ void SerializerContext::WriteRawBytes(const FunctionCallbackInfo<Value>& args) {
+   ctx->serializer_.WriteRawBytes(bytes.data(), bytes.length());
+ }
+ 
+-DeserializerContext::DeserializerContext(Environment* env,
+-                                         Local<Object> wrap,
+-                                         Local<Value> buffer)
++DeserializerContext::DeserializerContext(
++    Environment* env,
++    Local<Object> wrap,
++    Local<ArrayBufferView> buffer,
++    std::shared_ptr<BackingStore> backing_store,
++    const uint8_t* data,
++    size_t length)
+   : BaseObject(env, wrap),
+-    data_(reinterpret_cast<const uint8_t*>(Buffer::Data(buffer))),
+-    length_(Buffer::Length(buffer)),
++    backing_store_(std::move(backing_store)),
++    data_(data),
++    length_(length),
+     deserializer_(env->isolate(), data_, length_, this) {
+   object()->Set(env->context(), env->buffer_string(), buffer).Check();
+ 
+@@ -339,7 +352,23 @@ void DeserializerContext::New(const FunctionCallbackInfo<Value>& args) {
+         env, "buffer must be a TypedArray or a DataView");
+   }
+ 
+-  new DeserializerContext(env, args.This(), args[0]);
++  Local<ArrayBufferView> view = args[0].As<ArrayBufferView>();
++  const size_t length = view->ByteLength();
++  std::shared_ptr<BackingStore> store = view->GetBuffer()->GetBackingStore();
++  const uint8_t* data =
++      static_cast<const uint8_t*>(store->Data()) + view->ByteOffset();
++  if (length > 0 && store->IsResizableByUserJavaScript()) {
++    // The memory becomes inaccessible when the ArrayBuffer is made smaller, so
++    // holding on to the backing store is not enough.
++    std::shared_ptr<BackingStore> copy = ArrayBuffer::NewBackingStore(
++        env->isolate(), length, BackingStoreInitializationMode::kUninitialized);
++    memcpy(copy->Data(), data, length);
++    store = std::move(copy);
++    data = static_cast<const uint8_t*>(store->Data());
++  }
++
++  new DeserializerContext(
++      env, args.This(), view, std::move(store), data, length);
+ }
+ 
+ void DeserializerContext::ReadHeader(const FunctionCallbackInfo<Value>& args) {
+diff --git a/src/node_worker.cc b/src/node_worker.cc
+index 416a9e0cfcfa..bec3aadeedcb 100644
+--- a/src/node_worker.cc
++++ b/src/node_worker.cc
+@@ -1447,19 +1447,23 @@ void Worker::TakeHeapSnapshot(const FunctionCallbackInfo<Value>& args) {
+     heap::HeapSnapshotPointer snapshot{
+         worker_env->isolate()->GetHeapProfiler()->TakeHeapSnapshot(options)};
+     CHECK(snapshot);
++    // The snapshot belongs to the isolate of the worker, which can be disposed
++    // before the parent thread reads the snapshot. Only pass on the JSON.
++    heap::SerializedHeapSnapshot serialized =
++        heap::SerializeHeapSnapshot(std::move(snapshot));
+ 
+     // Here, the worker thread temporarily owns the WorkerHeapSnapshotTaker
+     // object.
+ 
+     env->SetImmediateThreadsafe(
+         [taker = std::move(taker),
+-         snapshot = std::move(snapshot)](Environment* env) mutable {
++         serialized = std::move(serialized)](Environment* env) mutable {
+           HandleScope handle_scope(env->isolate());
+           Context::Scope context_scope(env->context());
+ 
+           AsyncHooks::DefaultTriggerAsyncIdScope trigger_id_scope(taker->get());
+           BaseObjectPtr<AsyncWrap> stream =
+-              heap::CreateHeapSnapshotStream(env, std::move(snapshot));
++              heap::CreateHeapSnapshotStream(env, std::move(serialized));
+           Local<Value> args[] = {stream->object()};
+           taker->get()->MakeCallback(
+               env->ondone_string(), arraysize(args), args);
+diff --git a/test/parallel/test-buffer-resize-in-conversion.js b/test/parallel/test-buffer-resize-in-conversion.js
+new file mode 100644
+index 000000000000..3059f80bd697
+--- /dev/null
++++ b/test/parallel/test-buffer-resize-in-conversion.js
+@@ -0,0 +1,52 @@
++'use strict';
++
++require('../common');
++const assert = require('assert');
++
++// Converting an argument to a number can run user code. The process must not
++// crash if that code shrinks the memory of the buffer.
++
++const size = 1024 * 1024;
++
++function test(method, getArgs, expected) {
++  const arrayBuffer = new ArrayBuffer(size, { maxByteLength: size });
++  const buffer = Buffer.from(arrayBuffer);
++  const shrink = (value) => ({
++    valueOf() {
++      arrayBuffer.resize(0);
++      return value;
++    },
++  });
++  const run = () => buffer[method](...getArgs(shrink));
++  if (typeof expected === 'string') {
++    assert.throws(run, { code: expected });
++  } else {
++    assert.strictEqual(run(), expected);
++  }
++  assert.strictEqual(buffer.length, 0);
++}
++
++test('fill', (shrink) => [shrink(1)], 'ERR_BUFFER_OUT_OF_BOUNDS');
++
++for (const encoding of [
++  'ascii', 'base64', 'base64url', 'hex', 'latin1', 'ucs2', 'utf8',
++]) {
++  const slice = `${encoding}Slice`;
++  test(slice, (shrink) => [shrink(0), size], 'ERR_OUT_OF_RANGE');
++  test(slice, (shrink) => [0, shrink(size)], 'ERR_OUT_OF_RANGE');
++}
++
++for (const encoding of ['base64', 'base64url', 'hex', 'ucs2']) {
++  const write = `${encoding}Write`;
++  test(write, (shrink) => ['abcd', shrink(size - 8)], 'ERR_BUFFER_OUT_OF_BOUNDS');
++  test(write, (shrink) => ['abcd', size - 8, shrink(4)], 'ERR_BUFFER_OUT_OF_BOUNDS');
++  test(write, (shrink) => ['abcd', 0, shrink(4)], 0);
++}
++
++// The end defaults to the current length.
++{
++  const arrayBuffer = new ArrayBuffer(8, { maxByteLength: 8 });
++  const buffer = Buffer.from(arrayBuffer).fill('a');
++  const start = { valueOf() { arrayBuffer.resize(4); return 1; } };
++  assert.strictEqual(buffer.latin1Slice(start), 'aaa');
++}
+diff --git a/test/parallel/test-child-process-stdio-invalid-fd.js b/test/parallel/test-child-process-stdio-invalid-fd.js
+new file mode 100644
+index 000000000000..13b7bc51ff05
+--- /dev/null
++++ b/test/parallel/test-child-process-stdio-invalid-fd.js
+@@ -0,0 +1,18 @@
++'use strict';
++
++require('../common');
++const assert = require('assert');
++const { spawn, spawnSync } = require('child_process');
++
++// Numbers that can't be a file descriptor must not abort the process.
++
++for (const fd of [2 ** 31, 2 ** 32, 1.5, NaN, Infinity]) {
++  for (const stdio of [[fd], ['pipe', 'pipe', fd], [{ fd }]]) {
++    for (const fn of [spawn, spawnSync]) {
++      assert.throws(() => fn(process.execPath, ['-v'], { stdio }), {
++        name: 'TypeError',
++        code: 'ERR_INVALID_ARG_VALUE',
++      });
++    }
++  }
++}
+diff --git a/test/parallel/test-inspector-collected-context.js b/test/parallel/test-inspector-collected-context.js
+new file mode 100644
+index 000000000000..c393e78b3e45
+--- /dev/null
++++ b/test/parallel/test-inspector-collected-context.js
+@@ -0,0 +1,78 @@
++// Flags: --expose-gc
++'use strict';
++
++// Contexts are removed from the inspector in a task after they were garbage
++// collected. Using them before that task ran must not crash the process.
++
++const common = require('../common');
++common.skipIfInspectorDisabled();
++
++const assert = require('assert');
++const { Session } = require('inspector');
++const vm = require('vm');
++
++const kContexts = 10;
++
++const session = new Session();
++session.connect();
++
++const created = [];
++session.on('Runtime.executionContextCreated', ({ params }) => {
++  created.push(params.context.id);
++});
++const destroyed = new Set();
++session.on('Runtime.executionContextDestroyed', ({ params }) => {
++  destroyed.add(params.executionContextId);
++});
++session.post('Runtime.enable', common.mustSucceed());
++created.length = 0;
++
++function createContexts() {
++  for (let i = 0; i < kContexts; i++) vm.runInNewContext('console.log(1)');
++}
++
++createContexts();
++assert.strictEqual(created.length, kContexts);
++
++setImmediate(common.mustCall(() => {
++  global.gc();
++  assert.strictEqual(destroyed.size, 0);
++
++  let failed = 0;
++  for (const contextId of created) {
++    for (const [method, params] of [
++      ['Runtime.evaluate', { expression: '1', contextId }],
++      ['Runtime.callFunctionOn', {
++        functionDeclaration: 'function() {}',
++        executionContextId: contextId,
++      }],
++      ['Runtime.globalLexicalScopeNames', { executionContextId: contextId }],
++      ['Runtime.addBinding', { name: 'a', executionContextId: contextId }],
++    ]) {
++      session.post(method, params, common.mustCall((error) => {
++        if (!error) return;
++        assert.match(error.message, /Cannot find (execution )?context with/);
++        failed++;
++      }));
++    }
++  }
++  assert.notStrictEqual(failed, 0);
++
++  // Uses all contexts.
++  session.post('Runtime.addBinding', { name: 'b' }, common.mustSucceed());
++
++  // Reports the console messages of all contexts.
++  const other = new Session();
++  other.connect();
++  other.on('Runtime.consoleAPICalled', common.mustCall(({ params }) => {
++    assert.strictEqual(params.type, 'log');
++  }, kContexts));
++  other.post('Runtime.enable', common.mustSucceed());
++  other.disconnect();
++
++  setTimeout(common.mustCall(() => {
++    // The contexts are still removed.
++    assert.notStrictEqual(destroyed.size, 0);
++    session.disconnect();
++  }), common.platformTimeout(50));
++}));
+diff --git a/test/parallel/test-inspector-disconnect-in-callback.js b/test/parallel/test-inspector-disconnect-in-callback.js
+new file mode 100644
+index 000000000000..f0d8314bc004
+--- /dev/null
++++ b/test/parallel/test-inspector-disconnect-in-callback.js
+@@ -0,0 +1,90 @@
++'use strict';
++
++const common = require('../common');
++common.skipIfInspectorDisabled();
++
++const assert = require('assert');
++const { Session } = require('inspector');
++const vm = require('vm');
++
++// session.disconnect() must not crash the process if it is called by a
++// callback of the same session.
++
++function test(event, start) {
++  const session = new Session();
++  session.connect();
++  let disconnected = false;
++  // No further notifications are expected, so this is called only once.
++  session.on(event, common.mustCall(() => {
++    session.disconnect();
++    disconnected = true;
++    assert.throws(() => session.post('Runtime.enable'), {
++      code: 'ERR_INSPECTOR_NOT_CONNECTED',
++    });
++  }));
++  start(session);
++  assert.ok(disconnected);
++
++  // The session can be used again.
++  session.removeAllListeners();
++  session.connect();
++  session.post('Runtime.evaluate', { expression: '1 + 1' },
++               common.mustSucceed(({ result }) => {
++                 assert.strictEqual(result.value, 2);
++               }));
++  session.disconnect();
++}
++
++test('Runtime.executionContextCreated', (session) => {
++  session.post('Runtime.enable');
++});
++
++test('Runtime.consoleAPICalled', (session) => {
++  session.post('Runtime.enable');
++  console.log('message');
++});
++
++test('Debugger.scriptParsed', (session) => {
++  session.post('Debugger.enable');
++});
++
++test('Debugger.paused', (session) => {
++  session.post('Debugger.enable');
++  debugger; // eslint-disable-line no-debugger
++});
++
++test('HeapProfiler.addHeapSnapshotChunk', (session) => {
++  session.post('HeapProfiler.takeHeapSnapshot');
++});
++
++// In the callback of a command
++for (const method of [
++  'Runtime.enable', 'Runtime.getHeapUsage', 'Debugger.enable',
++  'NodeTracing.getCategories', 'Unknown.method',
++]) {
++  const session = new Session();
++  session.connect();
++  session.post(method, common.mustCall(() => session.disconnect()));
++}
++
++// In the code that is evaluated by a command
++{
++  const session = new Session();
++  session.connect();
++  globalThis.disconnect = common.mustCall(() => session.disconnect());
++  session.post('Runtime.evaluate', { expression: 'disconnect()' },
++               common.expectsError({ code: 'ERR_INSPECTOR_CLOSED' }));
++}
++
++// While other sessions receive the same notification
++{
++  const sessions = Array.from({ length: 3 }, () => new Session());
++  for (const session of sessions) {
++    session.connect();
++    session.post('Runtime.enable');
++    session.on('Runtime.executionContextCreated', common.mustCall(() => {
++      session.disconnect();
++    }));
++  }
++  vm.createContext();
++}
+diff --git a/test/parallel/test-inspector-evaluate-nested-object.js b/test/parallel/test-inspector-evaluate-nested-object.js
+new file mode 100644
+index 000000000000..0652140094d2
+--- /dev/null
++++ b/test/parallel/test-inspector-evaluate-nested-object.js
+@@ -0,0 +1,45 @@
++'use strict';
++
++// Evaluating to a deeply nested object must fail with a protocol error instead
++// of aborting the process.
++
++const common = require('../common');
++common.skipIfInspectorDisabled();
++
++const assert = require('assert');
++const { Session } = require('inspector');
++
++function nest(depth) {
++  const root = {};
++  let object = root;
++  for (let i = 0; i < depth; i++) object = object.next = {};
++  return root;
++}
++
++const session = new Session();
++session.connect();
++globalThis.nest = nest;
++
++const deep = { serializationOptions: { serialization: 'deep' } };
++
++session.post('Runtime.evaluate', {
++  expression: 'nest(200)',
++  returnByValue: true,
++}, common.mustSucceed(({ result }) => {
++  assert.deepStrictEqual(result.value, nest(200));
++}));
++
++for (const params of [
++  { expression: 'nest(350)', returnByValue: true },
++  { expression: 'nest(200)', ...deep },
++]) {
++  session.post('Runtime.evaluate', params, common.mustCall((error) => {
++    assert.match(error.message, /Failed to convert response to JSON/);
++  }));
++}
++
++// The session still works.
++session.post('Runtime.evaluate', { expression: '1 + 1' },
++             common.mustSucceed(({ result }) => {
++               assert.strictEqual(result.value, 2);
++             }));
+diff --git a/test/parallel/test-inspector-heap-allocation-tracker.js b/test/parallel/test-inspector-heap-allocation-tracker.js
+index 4002d15b3c16..13430e8b97a7 100644
+--- a/test/parallel/test-inspector-heap-allocation-tracker.js
++++ b/test/parallel/test-inspector-heap-allocation-tracker.js
+@@ -34,11 +34,10 @@ setTimeout(common.mustCall(() => {
+                data += event.params.chunk;
+              }));
+ 
+-  // TODO(addaleax): Using `{ reportProgress: true }` crashes the process
+-  // because the progress indication event would mean calling into JS while
+-  // a heap snapshot is being taken, which is forbidden.
+-  // What can we do about that?
+-  session.post('HeapProfiler.stopTrackingHeapObjects');
++  session.on('HeapProfiler.reportHeapSnapshotProgress',
++             common.mustCallAtLeast());
++  session.post('HeapProfiler.stopTrackingHeapObjects',
++               { reportProgress: true });
+ 
+   assert(data.includes('PassThrough'), data);
+ 
+diff --git a/test/parallel/test-inspector-heap-snapshot-progress.js b/test/parallel/test-inspector-heap-snapshot-progress.js
+new file mode 100644
+index 000000000000..e526067c6692
+--- /dev/null
++++ b/test/parallel/test-inspector-heap-snapshot-progress.js
+@@ -0,0 +1,41 @@
++'use strict';
++
++// The progress of a heap snapshot is reported while V8 iterates over the heap.
++// Listening to it from the same thread must not crash the process.
++
++const common = require('../common');
++common.skipIfInspectorDisabled();
++
++const assert = require('assert');
++const { Session } = require('inspector');
++
++for (const method of ['takeHeapSnapshot', 'stopTrackingHeapObjects']) {
++  const session = new Session();
++  session.connect();
++
++  const events = [];
++  let progress;
++  let snapshot = '';
++  session.on('HeapProfiler.reportHeapSnapshotProgress',
++             common.mustCallAtLeast(({ params }) => {
++               events.push('progress');
++               progress = params;
++             }));
++  session.on('HeapProfiler.addHeapSnapshotChunk',
++             common.mustCallAtLeast(({ params }) => {
++               events.push('chunk');
++               snapshot += params.chunk;
++             }));
++  session.post('HeapProfiler.startTrackingHeapObjects', common.mustSucceed());
++  session.post(`HeapProfiler.${method}`, {
++    reportProgress: true,
++  }, common.mustSucceed(() => {
++    assert.strictEqual(progress.finished, true);
++    assert.strictEqual(progress.done, progress.total);
++    // Everything is delivered in the right order.
++    assert.strictEqual(events.lastIndexOf('progress') + 1,
++                       events.indexOf('chunk'));
++    assert.ok(JSON.parse(snapshot).snapshot.node_count > 0);
++    setImmediate(() => session.disconnect());
++  }));
++}
+diff --git a/test/parallel/test-tls-write-after-wrap.js b/test/parallel/test-tls-write-after-wrap.js
+new file mode 100644
+index 000000000000..28a321474dcc
+--- /dev/null
++++ b/test/parallel/test-tls-write-after-wrap.js
+@@ -0,0 +1,34 @@
++'use strict';
++
++const common = require('../common');
++if (!common.hasCrypto) common.skip('missing crypto');
++
++const assert = require('assert');
++const fixtures = require('../common/fixtures');
++const tls = require('tls');
++
++// Writing to a TLS socket that was passed to another TLS socket must not abort
++// the process, even if both of them write at the same time.
++
++const server = tls.createServer({
++  key: fixtures.readKey('agent1-key.pem'),
++  cert: fixtures.readKey('agent1-cert.pem'),
++}, common.mustCall((socket) => {
++  socket.on('error', () => {});
++  socket.resume();
++}));
++
++server.listen(0, common.mustCall(() => {
++  const outer = tls.connect({
++    port: server.address().port,
++    rejectUnauthorized: false,
++  }, common.mustCall(() => {
++    const inner = tls.connect({ socket: outer, rejectUnauthorized: false });
++    inner.on('error', () => {});
++    inner.on('close', common.mustCall(() => server.close()));
++    outer.on('error', common.mustCall((err) => {
++      assert.strictEqual(err.code, 'EBUSY');
++    }));
++    outer.write('a'.repeat(100_000));
++  }));
++}));
+diff --git a/test/parallel/test-v8-deserializer-buffer-lifetime.js b/test/parallel/test-v8-deserializer-buffer-lifetime.js
+new file mode 100644
+index 000000000000..1add8d511b93
+--- /dev/null
++++ b/test/parallel/test-v8-deserializer-buffer-lifetime.js
+@@ -0,0 +1,51 @@
++// Flags: --expose-gc
++'use strict';
++
++require('../common');
++const assert = require('assert');
++const v8 = require('v8');
++
++// The process must not crash if the memory passed to a Deserializer is
++// released before everything was read.
++
++const size = 16 * 1024 * 1024;
++const value = [1, 2, 'abc'];
++
++function check(createBuffer, release) {
++  const arrayBuffer = createBuffer();
++  new Uint8Array(arrayBuffer).set(v8.serialize(value));
++  const deserializer = new v8.Deserializer(new Uint8Array(arrayBuffer));
++  release(arrayBuffer, deserializer);
++  globalThis.gc();
++  assert.strictEqual(deserializer.readHeader(), true);
++  assert.deepStrictEqual(deserializer.readValue(), value);
++  return deserializer;
++}
++
++// Resized
++{
++  const deserializer = check(
++    () => new ArrayBuffer(size, { maxByteLength: size }),
++    (arrayBuffer) => arrayBuffer.resize(0));
++  assert.throws(() => deserializer.readRawBytes(1), RangeError);
++}
++
++// Detached
++{
++  const deserializer = check(
++    () => new ArrayBuffer(size),
++    (arrayBuffer) => {
++      structuredClone(arrayBuffer, { transfer: [arrayBuffer] });
++    });
++  assert.throws(() => deserializer.readRawBytes(1), TypeError);
++}
++
++// Not referenced anymore
++check(() => new ArrayBuffer(size), (arrayBuffer, deserializer) => {
++  structuredClone(arrayBuffer, { transfer: [arrayBuffer] });
++  deserializer.buffer = undefined;
++});
++
++// Growable shared memory can only become larger.
++check(() => new SharedArrayBuffer(size, { maxByteLength: size * 2 }),
++      (arrayBuffer) => arrayBuffer.grow(size * 2));
+diff --git a/test/parallel/test-vm-compile-function-invalid-params.js b/test/parallel/test-vm-compile-function-invalid-params.js
+new file mode 100644
+index 000000000000..bda80973a6b3
+--- /dev/null
++++ b/test/parallel/test-vm-compile-function-invalid-params.js
+@@ -0,0 +1,23 @@
++'use strict';
++
++require('../common');
++const assert = require('assert');
++const vm = require('vm');
++
++// V8 rejects these without throwing an exception. This must not abort the
++// process.
++const expected = { name: 'TypeError', code: 'ERR_INVALID_ARG_VALUE' };
++
++for (const param of ['', ' ', 'a b', 'a,b', 'a = 1', '...a', '{a}', '\0', '1']) {
++  assert.throws(() => vm.compileFunction('return 1', [param]), expected);
++  assert.throws(() => vm.compileFunction('return 1', ['b', param]), expected);
++}
++
++for (const contextExtension of [new Proxy({}, {})]) {
++  assert.throws(
++    () => vm.compileFunction('return 1', [], {
++      contextExtensions: [contextExtension],
++    }), expected);
++}
++
++assert.strictEqual(vm.compileFunction('return a', ['a'])(1), 1);
+diff --git a/test/parallel/test-vm-lazy-domexception.js b/test/parallel/test-vm-lazy-domexception.js
+new file mode 100644
+index 000000000000..9e20f6992a7e
+--- /dev/null
++++ b/test/parallel/test-vm-lazy-domexception.js
+@@ -0,0 +1,34 @@
++'use strict';
++
++const common = require('../common');
++const assert = require('assert');
++const { spawnSync } = require('child_process');
++const vm = require('vm');
++
++// globalThis.DOMException is created when it is read for the first time. That
++// must also work from inside of a vm context that uses globalThis as sandbox.
++
++if (process.argv[2] === 'child') {
++  const result = vm.runInNewContext(process.argv[3], globalThis);
++  assert.strictEqual(result, DOMException);
++  assert.strictEqual(new result('message', 'AbortError').code, 20);
++  assert.throws(() => structuredClone(() => {}), DOMException);
++  return;
++}
++
++for (const code of [
++  'DOMException',
++  'globalThis.DOMException',
++  'Object.getOwnPropertyDescriptor(globalThis, "DOMException").value',
++  'Object.assign({}, { DOMException }).DOMException',
++]) {
++  const { status, signal, stderr } =
++    spawnSync(process.execPath, [__filename, 'child', code]);
++  assert.strictEqual(stderr.toString(), '');
++  assert.strictEqual(signal, null);
++  assert.strictEqual(status, 0);
++}
++
++vm.runInNewContext('check(typeof DOMException)', {
++  check: common.mustCall(),
++});
+diff --git a/test/parallel/test-vm-module-synthetic-export-names.js b/test/parallel/test-vm-module-synthetic-export-names.js
+new file mode 100644
+index 000000000000..62e3f7a35d0f
+--- /dev/null
++++ b/test/parallel/test-vm-module-synthetic-export-names.js
+@@ -0,0 +1,25 @@
++// Flags: --experimental-vm-modules
++'use strict';
++
++require('../common');
++const assert = require('assert');
++const { SyntheticModule } = require('vm');
++
++// Export names that are not strings must not abort the process.
++
++const noop = () => {};
++const expected = { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' };
++
++assert.throws(() => new SyntheticModule(new Array(1), noop), expected);
++// eslint-disable-next-line no-sparse-arrays
++assert.throws(() => new SyntheticModule(['a', , 'b'], noop), expected);
++
++// Every name is only read once.
++{
++  let reads = 0;
++  const names = ['a'];
++  Object.defineProperty(names, 0, { get: () => (reads++ === 0 ? 'a' : 1) });
++  const module = new SyntheticModule(names, noop);
++  assert.strictEqual(reads, 1);
++  assert.deepStrictEqual(Object.keys(module.namespace), ['a']);
++}
+diff --git a/test/parallel/test-worker-heap-snapshot-after-exit.js b/test/parallel/test-worker-heap-snapshot-after-exit.js
+new file mode 100644
+index 000000000000..96a9bcd34fdf
+--- /dev/null
++++ b/test/parallel/test-worker-heap-snapshot-after-exit.js
+@@ -0,0 +1,52 @@
++'use strict';
++
++const common = require('../common');
++const assert = require('assert');
++const { once } = require('events');
++const { text } = require('stream/consumers');
++const { Worker } = require('worker_threads');
++
++// The snapshot of a worker must stay readable after the worker has exited.
++
++async function getSnapshotOfExitedWorker() {
++  const worker = new Worker('setInterval(() => {}, 1000);', { eval: true });
++  await once(worker, 'online');
++  const stream = await worker.getHeapSnapshot();
++  await worker.terminate();
++  return stream;
++}
++
++async function testRead() {
++  const stream = await getSnapshotOfExitedWorker();
++  const { snapshot, nodes, strings } = JSON.parse(await text(stream));
++  assert.ok(snapshot.node_count > 0);
++  assert.strictEqual(nodes.length,
++                     snapshot.node_count * snapshot.meta.node_fields.length);
++  assert.ok(strings.length > 0);
++}
++
++async function testDestroy() {
++  const stream = await getSnapshotOfExitedWorker();
++  stream.destroy();
++  await once(stream, 'close');
++}
++
++// The parent of the worker is terminated while it is waiting for the snapshot.
++async function testNested() {
++  const worker = new Worker(`
++    const { parentPort, Worker } = require('worker_threads');
++    const worker = new Worker('setInterval(() => {}, 1000);', { eval: true });
++    worker.on('online', () => {
++      worker.getHeapSnapshot();
++      parentPort.postMessage('started');
++      // Give the nested worker time to take the snapshot.
++      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
++      process.exit();
++    });
++  `, { eval: true });
++  await once(worker, 'message');
++  await once(worker, 'exit');
++}
++
++Promise.all([testRead(), testDestroy(), testNested()])
++  .then(common.mustCall());
+diff --git a/test/parallel/test-worker-terminate-crypto-jobs.js b/test/parallel/test-worker-terminate-crypto-jobs.js
+new file mode 100644
+index 000000000000..8de41a12faf2
+--- /dev/null
++++ b/test/parallel/test-worker-terminate-crypto-jobs.js
+@@ -0,0 +1,38 @@
++'use strict';
++
++const common = require('../common');
++if (!common.hasCrypto) common.skip('missing crypto');
++
++const { once } = require('events');
++const { setTimeout: sleep } = require('timers/promises');
++const { Worker } = require('worker_threads');
++
++// Terminating a worker while results of crypto operations are being created
++// must not abort the process.
++
++const code = `
++  const { generateKeyPair, subtle } = require('crypto');
++  const algorithm = { name: 'ECDSA', namedCurve: 'P-256' };
++  const webCrypto = () =>
++    subtle.generateKey(algorithm, true, ['sign', 'verify']).then(webCrypto);
++  const callback = () => generateKeyPair('ec', {
++    namedCurve: 'P-256',
++    publicKeyEncoding: { type: 'spki', format: 'pem' },
++    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
++  }, callback);
++  for (let i = 0; i < 8; i++) {
++    webCrypto();
++    callback();
++  }
++`;
++
++async function test() {
++  for (let i = 0; i < 25; i++) {
++    const worker = new Worker(code, { eval: true });
++    await once(worker, 'online');
++    await sleep(i * 2);
++    await worker.terminate();
++  }
++}
++
++Promise.all([test(), test(), test()]).then(common.mustCall());
