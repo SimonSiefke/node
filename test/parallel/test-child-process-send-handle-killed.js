@@ -1,52 +1,42 @@
 'use strict';
 
-// A socket that was sent to a child process should be closed when the child is
-// killed before it received the socket, and 'disconnect' should be emitted.
+// When a child process exits before it has received the sockets that were sent
+// to it, the sockets should be closed and 'disconnect' should be emitted.
 
 const common = require('../common');
-
-if (common.isWindows)
-  common.skip('the child is stopped with SIGSTOP');
-
+const fixtures = require('../common/fixtures');
 const assert = require('assert');
 const { fork } = require('child_process');
-const { once } = require('events');
 const net = require('net');
 
-if (process.argv[2] === 'child') {
-  process.on('message', () => {});
-  process.send('ready');
-  return;
+function test({ disconnect }) {
+  const sockets = [];
+  const server = net.createServer(common.mustCall((socket) => {
+    sockets.push(socket);
+    if (sockets.length < 3) return;
+    server.close();
+
+    // This child exits without reading the messages.
+    const child = fork(fixtures.path('exit.js'));
+    child.on('disconnect', common.mustCall());
+    child.send('sent', sockets[0]);
+    // The other messages are queued until the first socket is received.
+    child.send('queued', sockets[1], common.mustCall((err) => {
+      assert.strictEqual(err.code, 'ERR_IPC_CHANNEL_CLOSED');
+    }));
+    child.send('queued', sockets[2], { keepOpen: true }, common.mustCall((err) => {
+      assert.strictEqual(err.code, 'ERR_IPC_CHANNEL_CLOSED');
+      assert.strictEqual(sockets[2].destroyed, false);
+      sockets[2].destroy();
+    }));
+    if (disconnect) child.disconnect();
+  }, 3));
+
+  server.listen(0, common.mustCall(() => {
+    for (let i = 0; i < 3; i++)
+      net.connect(server.address().port).resume().on('close', common.mustCall());
+  }));
 }
 
-const getSockets = () => process.getActiveResourcesInfo().filter((name) => name === 'TCPSocketWrap').length;
-
-async function test(server, { disconnect }) {
-  const child = fork(__filename, ['child']);
-  await once(child, 'message');
-  child.kill('SIGSTOP');
-
-  const client = net.connect(server.address().port, '127.0.0.1');
-  client.on('error', () => {});
-  client.resume();
-  const closed = once(client, 'close');
-  const [socket] = await once(server, 'connection');
-
-  child.send('socket', socket);
-  child.send('queued');
-  if (disconnect) child.disconnect();
-  const disconnected = once(child, 'disconnect');
-  child.kill('SIGKILL');
-  await disconnected;
-  await closed;
-  assert.strictEqual(child.channel, null);
-  assert.strictEqual(getSockets(), 0);
-}
-
-(async () => {
-  const server = net.createServer().listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  await test(server, { disconnect: false });
-  await test(server, { disconnect: true });
-  server.close();
-})().then(common.mustCall());
+test({ disconnect: false });
+test({ disconnect: true });
