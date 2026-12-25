@@ -16,7 +16,7 @@ if (cluster.isWorker) {
   net.createServer((socket) => socket.end('ok')).listen(0, '127.0.0.1');
   process.on('message', () => {
     // Block the event loop, but send messages to the primary.
-    while (true) {
+    for (let i = 0; i < 30_000; i++) {
       process.send('busy');
       common.sleepSync(2);
     }

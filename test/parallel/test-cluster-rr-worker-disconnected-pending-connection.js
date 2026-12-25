@@ -55,7 +55,6 @@ async function testNewConnection() {
 
 async function testQueuedConnection() {
   const { worker, port1 } = await fork();
-  worker.on('error', () => {});
   worker.send(200);
   const clients = [1, 2].map(() => net.connect(port1, '127.0.0.1').setEncoding('utf8').toArray());
   // The first connection is sent to the worker, the second one is queued.
@@ -66,7 +65,25 @@ async function testQueuedConnection() {
   await Promise.all(clients);
 }
 
+async function testDisconnectInExitListener() {
+  const { worker, port1 } = await fork();
+  const { worker: otherWorker } = await fork();
+  worker.send(60_000);
+  const response = net.connect(port1, '127.0.0.1').setEncoding('utf8').toArray();
+  while (countSockets() < 2) await new Promise(setImmediate);
+
+  worker.on('exit', common.mustCall(() => {
+    // Some platforms can report the exit before the end of the channel.
+    if (worker.isConnected()) return otherWorker.disconnect();
+    // The callback has to wait for the other worker.
+    cluster.disconnect(common.mustCall(() => assert(otherWorker.isDead())));
+  }));
+  worker.process.kill('SIGKILL');
+  assert.deepStrictEqual(await response, ['ok']);
+}
+
 (async () => {
   await testNewConnection();
   await testQueuedConnection();
+  await testDisconnectInExitListener();
 })().then(common.mustCall());
