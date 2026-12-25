@@ -2248,10 +2248,10 @@ including workers created by other workers. Each event contains a snapshot of
 the registered worker thread IDs. The main thread's ID (`0`) is not included.
 
 The registry tracks workers through their internal messaging ports. Registration
-can occur before a worker is online. Removal occurs when the parent thread
-processes the worker's exit and can be delayed if the parent thread is blocked.
-Consequently, a snapshot does not guarantee that every listed worker is ready or
-still running.
+can occur before a worker is online. Removal occurs when the main thread notices
+that the worker has ended, which can be before the worker's `'exit'` event is
+emitted, and can be delayed if the main thread is blocked. Consequently, a
+snapshot does not guarantee that every listed worker is ready or still running.
 
 #### SQLite
 
