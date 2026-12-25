@@ -311,6 +311,36 @@ index 5701671a99f3..b360f61f3061 100644
        syntheticEvaluationSteps: evaluateCallback,
        context,
        identifier,
+diff --git a/src/api/environment.cc b/src/api/environment.cc
+index 265ef37cd405..a1aa7079a037 100644
+--- a/src/api/environment.cc
++++ b/src/api/environment.cc
+@@ -17,6 +17,7 @@
+ #include "node_snapshot_builder.h"
+ #include "node_v8_platform-inl.h"
+ #include "node_wasm_web_api.h"
++#include "node_worker.h"
+ #include "uv.h"
+ #ifdef NODE_ENABLE_VTUNE_PROFILING
+ #include "../deps/v8/third_party/vtune/v8-vtune.h"
+@@ -465,6 +466,17 @@ Environment* CreateEnvironment(
+                                      thread_name);
+   CHECK_NOT_NULL(env);
+ 
++  if (for_worker) {
++    // The worker replaces this when the Environment was created. If there is an
++    // exception before that, for example because the stack is too small, the
++    // default handler would exit the whole process.
++    env->set_process_exit_handler([](Environment* env, ExitCode exit_code) {
++      env->worker_context()->Exit(exit_code,
++                                  "ERR_WORKER_INIT_FAILED",
++                                  "Failed to create the environment");
++    });
++  }
++
+   if (use_snapshot) {
+     context = Context::FromSnapshot(isolate,
+                                     SnapshotData::kNodeMainContextIndex,
 diff --git a/src/crypto/crypto_keygen.h b/src/crypto/crypto_keygen.h
 index f377568c7e04..07c9f9eb5c6f 100644
 --- a/src/crypto/crypto_keygen.h
@@ -1646,6 +1676,34 @@ index 000000000000..62e3f7a35d0f
 +  assert.strictEqual(reads, 1);
 +  assert.deepStrictEqual(Object.keys(module.namespace), ['a']);
 +}
+diff --git a/test/parallel/test-worker-bootstrap-stack-overflow.js b/test/parallel/test-worker-bootstrap-stack-overflow.js
+new file mode 100644
+index 000000000000..6bb4b3737b7b
+--- /dev/null
++++ b/test/parallel/test-worker-bootstrap-stack-overflow.js
+@@ -0,0 +1,22 @@
++'use strict';
++
++// If the stack of a worker is too small to create its environment, only the
++// worker must fail and not the whole process.
++
++const common = require('../common');
++const assert = require('assert');
++const { Worker } = require('worker_threads');
++
++const codes = new Set();
++
++async function test(stackSizeMb) {
++  const worker = new Worker('', { eval: true, resourceLimits: { stackSizeMb } });
++  // The error is optional, because some sizes can be large enough.
++  worker.on('error', ({ code }) => codes.add(code));
++  await new Promise((resolve) => worker.on('exit', resolve));
++}
++
++Promise.all([0.05, 0.1, 0.15, 0.2, 0.3, 0.5].map(test))
++  .then(common.mustCall(() => {
++    assert.ok(codes.has('ERR_WORKER_INIT_FAILED'), [...codes].join());
++  }));
 diff --git a/test/parallel/test-worker-heap-snapshot-after-exit.js b/test/parallel/test-worker-heap-snapshot-after-exit.js
 new file mode 100644
 index 000000000000..96a9bcd34fdf

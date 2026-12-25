@@ -1,1 +1,1 @@
-buffer-resize deserializer inspector-collected-context inspector-disconnect inspector-nested-object inspector-permission-drop inspector-snapshot-progress lazy-domexception spawn-stdio synthetic-module tls-busy-write vm-compile-function worker-crypto-job worker-heap-snapshot 
+buffer-resize deserializer inspector-collected-context inspector-disconnect inspector-nested-object inspector-permission-drop inspector-snapshot-progress lazy-domexception spawn-stdio synthetic-module tls-busy-write vm-compile-function worker-bootstrap worker-crypto-job worker-heap-snapshot 
