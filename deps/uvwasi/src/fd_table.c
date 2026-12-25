@@ -421,7 +421,6 @@ uvwasi_errno_t uvwasi_fd_table_renumber(struct uvwasi_s* uvwasi,
   struct uvwasi_fd_wrap_t* src_entry;
   uv_fs_t req;
   uvwasi_errno_t err;
-  int r;
 
   if (uvwasi == NULL || table == NULL)
     return UVWASI_EINVAL;
@@ -448,14 +447,11 @@ uvwasi_errno_t uvwasi_fd_table_renumber(struct uvwasi_s* uvwasi,
   uv_mutex_lock(&dst_entry->mutex);
   uv_mutex_lock(&src_entry->mutex);
 
-  /* Close the existing destination descriptor. */
-  r = uv_fs_close(NULL, &req, dst_entry->fd, NULL);
-  uv_fs_req_cleanup(&req);
-  if (r != 0) {
-    uv_mutex_unlock(&src_entry->mutex);
-    uv_mutex_unlock(&dst_entry->mutex);
-    err = uvwasi__translate_uv_error(r);
-    goto exit;
+  /* Close the existing destination descriptor, unless it belongs to the
+     embedder. It cannot be used anymore, even if closing it failed. */
+  if (!dst_entry->is_stdio) {
+    uv_fs_close(NULL, &req, dst_entry->fd, NULL);
+    uv_fs_req_cleanup(&req);
   }
 
   /* Move the source entry to the destination slot in the table. */
