@@ -32,52 +32,39 @@ async function fork() {
   return { worker, port };
 }
 
-// Returns a client whose connection was sent to `worker`, but not accepted by it.
-async function connect(worker, port) {
-  worker.send('block');
-  const client = net.connect(port, '127.0.0.1');
-  await once(client, 'connect');
-  while (countSockets() < 2) await new Promise(setImmediate);
-  return client;
-}
+async function test({ exitFirst, hasOtherWorker, disconnect }) {
+  const { worker, port } = await fork();
+  worker.on('disconnect', common.mustCall());
 
-async function kill(worker, exitFirst) {
-  const exited = once(worker, 'exit');
+  // The connection is sent to the worker, but not accepted, because it is blocked.
+  worker.send('block');
+  const client = net.connect(port, '127.0.0.1').setEncoding('utf8');
+  const response = client.toArray();
+  const closed = once(client, 'close');
+  while (countSockets() < 2) await new Promise(setImmediate);
+
+  const { worker: otherWorker } = hasOtherWorker ? await fork() : {};
+  if (disconnect) cluster.disconnect(common.mustCall());
+
   // When there are unread messages, the exit is reported before the end of the channel.
   if (exitFirst) common.sleepSync(20);
   worker.process.kill('SIGKILL');
   if (exitFirst) common.sleepSync(100);
-  await exited;
-}
 
-async function test(exitFirst) {
-  {
-    // The only worker is killed.
-    const { worker, port } = await fork();
-    const client = await connect(worker, port);
-    client.resume();
-    const closed = once(client, 'close');
-    await kill(worker, exitFirst);
-    await closed;
-  }
-
-  {
-    // Another worker is still running.
-    const { worker, port } = await fork();
-    const client = await connect(worker, port);
-    const response = client.setEncoding('utf8').toArray();
-    const { worker: otherWorker } = await fork();
-    await kill(worker, exitFirst);
-    assert.deepStrictEqual(await response, ['ok']);
+  assert.deepStrictEqual(await response, hasOtherWorker ? ['ok'] : []);
+  await closed;
+  if (hasOtherWorker) {
     otherWorker.disconnect();
     await once(otherWorker, 'exit');
   }
-
   assert.deepStrictEqual(Object.keys(cluster.workers), []);
   assert.strictEqual(countSockets(), 0);
 }
 
 (async () => {
-  await test(false);
-  await test(true);
+  for (const exitFirst of [false, true]) {
+    await test({ exitFirst });
+    await test({ exitFirst, hasOtherWorker: true });
+    await test({ exitFirst, disconnect: true });
+  }
 })().then(common.mustCall());
