@@ -7,12 +7,12 @@
 const common = require('../common');
 const { gcUntil } = require('../common/gc');
 const assert = require('assert');
-const { createRequire } = require('module');
+const Module = require('module');
 const { pathToFileURL } = require('url');
 const vfs = require('node:vfs');
 const { getOrInitializeCascadedLoader } = require('internal/modules/esm/loader');
 
-const createdRequire = createRequire(__filename);
+const createdRequire = Module.createRequire(__filename);
 const importFile = (filename, options) => import(pathToFileURL(filename), options);
 
 // Loads a file of the VFS and returns an object that belongs to it.
@@ -37,6 +37,12 @@ const loaders = {
   'import(), then require() of JSON': async (dir) => {
     await importFile(`${dir}/data.json`, { with: { type: 'json' } });
     return require(`${dir}/data.json`);
+  },
+  // The module is only found by its filename.
+  'require(), deleted from the cache': (dir) => {
+    const result = require(`${dir}/index.js`);
+    delete require.cache[require.resolve(`${dir}/index.js`)];
+    return result;
   },
 };
 
@@ -70,15 +76,27 @@ const loaders = {
     fs.unmount();
     fs.writeFileSync('/dependency.js', 'module.exports = "js";');
     const mountPoint = fs.mount();
+    const { length } = module.children;
+    // The old result is only used when that file is loaded again.
+    createdRequire(`${mountPoint}/dependency.json`);
     require(`${mountPoint}/dependency.json`);
+    // A module in the cache also lists modules that were already loaded.
+    assert.strictEqual(module.children.length, length + 1);
     assert.strictEqual(require(`${mountPoint}/${request}`), 'js');
     fs.unmount();
   }
 
-  // Modules that did not load a file of the VFS are not changed.
+  // Other modules are still added to a parent that is not in the cache.
+  const parent = new Module();
+  parent.require(__filename);
+  assert.deepStrictEqual(parent.children, [module]);
+
+  // Other modules stay children, also when they are cached as a file of the VFS.
+  module.children.push(module);
   const { children } = module;
   const fs = vfs.create();
-  fs.mount();
+  require.cache[`${fs.mount()}/index.js`] = module;
   fs.unmount();
   assert.strictEqual(module.children, children);
+  assert.ok(children.includes(module));
 })().then(common.mustCall());
