@@ -1,0 +1,161 @@
+diff --git a/src/inspector_js_api.cc b/src/inspector_js_api.cc
+index 87fc44b4c448..e2404c6954c2 100644
+--- a/src/inspector_js_api.cc
++++ b/src/inspector_js_api.cc
+@@ -101,6 +101,8 @@ class JSBindingsConnection : public BaseObject {
+   }
+ 
+   void SendMessageToFrontend(const v8_inspector::StringView& message) {
++    // The session was disconnected but is not destroyed yet.
++    if (destroying_session_) return;
+     if (in_gc_ || delivering_ || !pending_messages_.empty()) {
+       pending_messages_.emplace_back(
+           message.is8Bit()
+@@ -117,7 +119,9 @@ class JSBindingsConnection : public BaseObject {
+     Local<Value> argument;
+     if (!ToV8Value(env()->context(), message, isolate).ToLocal(&argument))
+       return;
++    session_use_count_++;
+     OnMessage(argument);
++    session_use_count_--;
+   }
+ 
+   void OnMessage(Local<Value> value) {
+@@ -193,6 +197,17 @@ class JSBindingsConnection : public BaseObject {
+   // See https://github.com/nodejs/node/pull/46942
+   void Disconnect() {
+     BaseObjectPtr<JSBindingsConnection> strong_ref{this};
++    if (session_ && session_use_count_ > 0) {
++      // Called by JavaScript that was called by the inspector, for example in
++      // the handler of a notification. The inspector continues to use the
++      // session when that JavaScript returns, so destroy it later.
++      destroying_session_ = true;
++      env()->SetImmediate(
++          [session = std::move(session_)](Environment* env) mutable {
++            session.reset();
++          },
++          CallbackFlags::kUnrefed);
++    }
+     session_.reset();
+     Detach();
+   }
+@@ -209,8 +224,12 @@ class JSBindingsConnection : public BaseObject {
+     CHECK(info[0]->IsString());
+ 
+     if (session->session_) {
+-      session->session_->Dispatch(
++      BaseObjectPtr<JSBindingsConnection> strong_ref{session};
++      InspectorSession* inspector_session = session->session_.get();
++      session->session_use_count_++;
++      inspector_session->Dispatch(
+           ToInspectorString(info.GetIsolate(), info[0])->string());
++      session->session_use_count_--;
+     }
+   }
+ 
+@@ -234,6 +253,9 @@ class JSBindingsConnection : public BaseObject {
+   bool in_gc_ = false;
+   bool delivering_ = false;
+   bool flush_scheduled_ = false;
++  // Number of calls on the stack that need the session to stay alive.
++  int session_use_count_ = 0;
++  bool destroying_session_ = false;
+ };
+ 
+ static bool InspectorEnabled(Environment* env) {
+diff --git a/test/parallel/test-inspector-disconnect-in-callback.js b/test/parallel/test-inspector-disconnect-in-callback.js
+new file mode 100644
+index 000000000000..f0d8314bc004
+--- /dev/null
++++ b/test/parallel/test-inspector-disconnect-in-callback.js
+@@ -0,0 +1,90 @@
++'use strict';
++
++const common = require('../common');
++common.skipIfInspectorDisabled();
++
++const assert = require('assert');
++const { Session } = require('inspector');
++const vm = require('vm');
++
++// session.disconnect() must not crash the process if it is called by a
++// callback of the same session.
++
++function test(event, start) {
++  const session = new Session();
++  session.connect();
++  let disconnected = false;
++  // No further notifications are expected, so this is called only once.
++  session.on(event, common.mustCall(() => {
++    session.disconnect();
++    disconnected = true;
++    assert.throws(() => session.post('Runtime.enable'), {
++      code: 'ERR_INSPECTOR_NOT_CONNECTED',
++    });
++  }));
++  start(session);
++  assert.ok(disconnected);
++
++  // The session can be used again.
++  session.removeAllListeners();
++  session.connect();
++  session.post('Runtime.evaluate', { expression: '1 + 1' },
++               common.mustSucceed(({ result }) => {
++                 assert.strictEqual(result.value, 2);
++               }));
++  session.disconnect();
++}
++
++test('Runtime.executionContextCreated', (session) => {
++  session.post('Runtime.enable');
++});
++
++test('Runtime.consoleAPICalled', (session) => {
++  session.post('Runtime.enable');
++  console.log('message');
++});
++
++test('Debugger.scriptParsed', (session) => {
++  session.post('Debugger.enable');
++});
++
++test('Debugger.paused', (session) => {
++  session.post('Debugger.enable');
++  debugger; // eslint-disable-line no-debugger
++});
++
++test('HeapProfiler.addHeapSnapshotChunk', (session) => {
++  session.post('HeapProfiler.takeHeapSnapshot');
++});
++
++// In the callback of a command
++for (const method of [
++  'Runtime.enable', 'Runtime.getHeapUsage', 'Debugger.enable',
++  'NodeTracing.getCategories', 'Unknown.method',
++]) {
++  const session = new Session();
++  session.connect();
++  session.post(method, common.mustCall(() => session.disconnect()));
++}
++
++// In the code that is evaluated by a command
++{
++  const session = new Session();
++  session.connect();
++  globalThis.disconnect = common.mustCall(() => session.disconnect());
++  session.post('Runtime.evaluate', { expression: 'disconnect()' },
++               common.expectsError({ code: 'ERR_INSPECTOR_CLOSED' }));
++}
++
++// While other sessions receive the same notification
++{
++  const sessions = Array.from({ length: 3 }, () => new Session());
++  for (const session of sessions) {
++    session.connect();
++    session.post('Runtime.enable');
++    session.on('Runtime.executionContextCreated', common.mustCall(() => {
++      session.disconnect();
++    }));
++  }
++  vm.createContext();
++}

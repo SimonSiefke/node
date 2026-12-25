@@ -1,0 +1,75 @@
+diff --git a/src/crypto/crypto_tls.cc b/src/crypto/crypto_tls.cc
+index 466fa8784082..0061ae977ed4 100644
+--- a/src/crypto/crypto_tls.cc
++++ b/src/crypto/crypto_tls.cc
+@@ -1185,7 +1185,7 @@ int TLSWrap::DoWrite(WriteWrap* w,
+   // defer reentrant write calls:
+   if (in_ssl_library_call()) {
+     Debug(this, "Deferring write issued from the SSL library's stack");
+-    CHECK(!current_write_);
++    if (current_write_) return UV_EBUSY;
+     current_write_.reset(w->GetAsyncWrap());
+ 
+     if (length > 0) {
+@@ -1227,7 +1227,7 @@ int TLSWrap::DoWrite(WriteWrap* w,
+     if (cycle_depth_ == 0) ClearOut();
+     if (BIO_pending(enc_out_) == 0) {
+       Debug(this, "No pending encrypted output, writing to underlying stream");
+-      CHECK(!current_empty_write_);
++      if (current_empty_write_) return UV_EBUSY;
+       current_empty_write_.reset(w->GetAsyncWrap());
+       StreamWriteResult res =
+           underlying_stream()->Write(bufs, count, send_handle);
+@@ -1241,8 +1241,10 @@ int TLSWrap::DoWrite(WriteWrap* w,
+     }
+   }
+ 
+-  // Store the current write wrap
+-  CHECK(!current_write_);
++  // Store the current write wrap. There can already be one if two streams write
++  // to this one, for example when the socket is used after it was passed to
++  // another TLS socket.
++  if (current_write_) return UV_EBUSY;
+   current_write_.reset(w->GetAsyncWrap());
+ 
+   // Write encrypted data to underlying stream and call Done().
+diff --git a/test/parallel/test-tls-write-after-wrap.js b/test/parallel/test-tls-write-after-wrap.js
+new file mode 100644
+index 000000000000..28a321474dcc
+--- /dev/null
++++ b/test/parallel/test-tls-write-after-wrap.js
+@@ -0,0 +1,34 @@
++'use strict';
++
++const common = require('../common');
++if (!common.hasCrypto) common.skip('missing crypto');
++
++const assert = require('assert');
++const fixtures = require('../common/fixtures');
++const tls = require('tls');
++
++// Writing to a TLS socket that was passed to another TLS socket must not abort
++// the process, even if both of them write at the same time.
++
++const server = tls.createServer({
++  key: fixtures.readKey('agent1-key.pem'),
++  cert: fixtures.readKey('agent1-cert.pem'),
++}, common.mustCall((socket) => {
++  socket.on('error', () => {});
++  socket.resume();
++}));
++
++server.listen(0, common.mustCall(() => {
++  const outer = tls.connect({
++    port: server.address().port,
++    rejectUnauthorized: false,
++  }, common.mustCall(() => {
++    const inner = tls.connect({ socket: outer, rejectUnauthorized: false });
++    inner.on('error', () => {});
++    inner.on('close', common.mustCall(() => server.close()));
++    outer.on('error', common.mustCall((err) => {
++      assert.strictEqual(err.code, 'EBUSY');
++    }));
++    outer.write('a'.repeat(100_000));
++  }));
++}));

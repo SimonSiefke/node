@@ -1,0 +1,56 @@
+diff --git a/src/node_messaging.cc b/src/node_messaging.cc
+index c412659ed12a..575319be9496 100644
+--- a/src/node_messaging.cc
++++ b/src/node_messaging.cc
+@@ -1687,7 +1687,10 @@ static void BroadcastChannel(const FunctionCallbackInfo<Value>& args) {
+ 
+ static void ExposeLazyDOMExceptionPropertyGetter(
+     Local<v8::Name> name, const v8::PropertyCallbackInfo<Value>& info) {
+-  auto context = info.GetIsolate()->GetCurrentContext();
++  // The property can be read from another context, for example when globalThis
++  // is the sandbox of a vm context. That one may still be initializing.
++  Local<Context> context =
++      info.Holder()->GetCreationContextChecked(info.GetIsolate());
+   Local<Function> domexception;
+   if (!GetDOMException(context).ToLocal(&domexception)) {
+     // V8 will have scheduled an error to be thrown.
+diff --git a/test/parallel/test-vm-lazy-domexception.js b/test/parallel/test-vm-lazy-domexception.js
+new file mode 100644
+index 000000000000..9e20f6992a7e
+--- /dev/null
++++ b/test/parallel/test-vm-lazy-domexception.js
+@@ -0,0 +1,34 @@
++'use strict';
++
++const common = require('../common');
++const assert = require('assert');
++const { spawnSync } = require('child_process');
++const vm = require('vm');
++
++// globalThis.DOMException is created when it is read for the first time. That
++// must also work from inside of a vm context that uses globalThis as sandbox.
++
++if (process.argv[2] === 'child') {
++  const result = vm.runInNewContext(process.argv[3], globalThis);
++  assert.strictEqual(result, DOMException);
++  assert.strictEqual(new result('message', 'AbortError').code, 20);
++  assert.throws(() => structuredClone(() => {}), DOMException);
++  return;
++}
++
++for (const code of [
++  'DOMException',
++  'globalThis.DOMException',
++  'Object.getOwnPropertyDescriptor(globalThis, "DOMException").value',
++  'Object.assign({}, { DOMException }).DOMException',
++]) {
++  const { status, signal, stderr } =
++    spawnSync(process.execPath, [__filename, 'child', code]);
++  assert.strictEqual(stderr.toString(), '');
++  assert.strictEqual(signal, null);
++  assert.strictEqual(status, 0);
++}
++
++vm.runInNewContext('check(typeof DOMException)', {
++  check: common.mustCall(),
++});

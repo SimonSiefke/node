@@ -1,0 +1,46 @@
+diff --git a/lib/internal/child_process.js b/lib/internal/child_process.js
+index 56a772de3717..6d37f9902a35 100644
+--- a/lib/internal/child_process.js
++++ b/lib/internal/child_process.js
+@@ -1105,10 +1105,13 @@ function getValidStdio(stdio, sync) {
+         fd: i,
+       });
+     } else if (typeof stdio === 'number' || typeof stdio.fd === 'number') {
+-      ArrayPrototypePush(acc, {
+-        type: 'fd',
+-        fd: typeof stdio === 'number' ? stdio : stdio.fd,
+-      });
++      const fd = typeof stdio === 'number' ? stdio : stdio.fd;
++      if (fd !== (fd | 0)) {
++        // File descriptors are 32-bit integers.
++        cleanup();
++        throw new ERR_INVALID_ARG_VALUE('stdio', stdio);
++      }
++      ArrayPrototypePush(acc, { type: 'fd', fd });
+     } else if (getHandleWrapType(stdio) || getHandleWrapType(stdio.handle) ||
+                getHandleWrapType(stdio._handle)) {
+       const handle = getHandleWrapType(stdio) ?
+diff --git a/test/parallel/test-child-process-stdio-invalid-fd.js b/test/parallel/test-child-process-stdio-invalid-fd.js
+new file mode 100644
+index 000000000000..13b7bc51ff05
+--- /dev/null
++++ b/test/parallel/test-child-process-stdio-invalid-fd.js
+@@ -0,0 +1,18 @@
++'use strict';
++
++require('../common');
++const assert = require('assert');
++const { spawn, spawnSync } = require('child_process');
++
++// Numbers that can't be a file descriptor must not abort the process.
++
++for (const fd of [2 ** 31, 2 ** 32, 1.5, NaN, Infinity]) {
++  for (const stdio of [[fd], ['pipe', 'pipe', fd], [{ fd }]]) {
++    for (const fn of [spawn, spawnSync]) {
++      assert.throws(() => fn(process.execPath, ['-v'], { stdio }), {
++        name: 'TypeError',
++        code: 'ERR_INVALID_ARG_VALUE',
++      });
++    }
++  }
++}

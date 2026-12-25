@@ -1,0 +1,100 @@
+diff --git a/src/crypto/crypto_keygen.h b/src/crypto/crypto_keygen.h
+index f377568c7e04..07c9f9eb5c6f 100644
+--- a/src/crypto/crypto_keygen.h
++++ b/src/crypto/crypto_keygen.h
+@@ -138,6 +138,8 @@ class KeyGenJob final : public CryptoJob<KeyGenTraits> {
+       if (encoded.ToLocal(result)) {
+         *err = Undefined(env->isolate());
+       } else {
++        if (CryptoJob<KeyGenTraits>::IsTerminating(env, try_catch))
++          return v8::Nothing<void>();
+         CHECK(try_catch.HasCaught());
+         CHECK(try_catch.CanContinue());
+         *result = Undefined(env->isolate());
+diff --git a/src/crypto/crypto_util.h b/src/crypto/crypto_util.h
+index db06010b04c6..9d0af01c0ee1 100644
+--- a/src/crypto/crypto_util.h
++++ b/src/crypto/crypto_util.h
+@@ -350,6 +350,8 @@ class CryptoJob : public AsyncWrap, public ThreadPoolWork {
+       {
+         node::errors::TryCatchScope try_catch(env);
+         if (ptr->ToResult(&err, &result).IsNothing()) {
++          // The worker is being terminated, nobody is waiting for the result.
++          if (IsTerminating(env, try_catch)) return;
+           CHECK(try_catch.HasCaught());
+           CHECK(try_catch.CanContinue());
+           err = try_catch.Exception();
+@@ -366,6 +368,7 @@ class CryptoJob : public AsyncWrap, public ThreadPoolWork {
+       {
+         node::errors::TryCatchScope try_catch(env);
+         if (!ToWebCryptoJobResult(env, result).ToLocal(&webcrypto_result)) {
++          if (IsTerminating(env, try_catch)) return;
+           CHECK(try_catch.HasCaught());
+           CHECK(try_catch.CanContinue());
+           ptr->RejectWebCrypto(try_catch.Exception());
+@@ -393,6 +396,7 @@ class CryptoJob : public AsyncWrap, public ThreadPoolWork {
+       // thrown and we should have caught it. Otherwise, args[0] and args[1]
+       // both should have been set to a value, even if the value is undefined.
+       if (ptr->ToResult(&args[0], &args[1]).IsNothing()) {
++        if (IsTerminating(env, try_catch)) return;
+         CHECK(try_catch.HasCaught());
+         CHECK(try_catch.CanContinue());
+         exception = try_catch.Exception();
+@@ -411,6 +415,13 @@ class CryptoJob : public AsyncWrap, public ThreadPoolWork {
+   virtual v8::Maybe<void> ToResult(v8::Local<v8::Value>* err,
+                                    v8::Local<v8::Value>* result) = 0;
+ 
++  // Whether creating the result failed because the execution of JavaScript is
++  // being terminated, for example by worker.terminate(). There is no exception
++  // to report in that case.
++  static bool IsTerminating(Environment* env, const v8::TryCatch& try_catch) {
++    return !try_catch.CanContinue() || !env->can_call_into_js();
++  }
++
+   CryptoJobMode mode() const { return mode_; }
+ 
+   CryptoErrorStore* errors() { return &errors_; }
+diff --git a/test/parallel/test-worker-terminate-crypto-jobs.js b/test/parallel/test-worker-terminate-crypto-jobs.js
+new file mode 100644
+index 000000000000..8de41a12faf2
+--- /dev/null
++++ b/test/parallel/test-worker-terminate-crypto-jobs.js
+@@ -0,0 +1,38 @@
++'use strict';
++
++const common = require('../common');
++if (!common.hasCrypto) common.skip('missing crypto');
++
++const { once } = require('events');
++const { setTimeout: sleep } = require('timers/promises');
++const { Worker } = require('worker_threads');
++
++// Terminating a worker while results of crypto operations are being created
++// must not abort the process.
++
++const code = `
++  const { generateKeyPair, subtle } = require('crypto');
++  const algorithm = { name: 'ECDSA', namedCurve: 'P-256' };
++  const webCrypto = () =>
++    subtle.generateKey(algorithm, true, ['sign', 'verify']).then(webCrypto);
++  const callback = () => generateKeyPair('ec', {
++    namedCurve: 'P-256',
++    publicKeyEncoding: { type: 'spki', format: 'pem' },
++    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
++  }, callback);
++  for (let i = 0; i < 8; i++) {
++    webCrypto();
++    callback();
++  }
++`;
++
++async function test() {
++  for (let i = 0; i < 25; i++) {
++    const worker = new Worker(code, { eval: true });
++    await once(worker, 'online');
++    await sleep(i * 2);
++    await worker.terminate();
++  }
++}
++
++Promise.all([test(), test(), test()]).then(common.mustCall());

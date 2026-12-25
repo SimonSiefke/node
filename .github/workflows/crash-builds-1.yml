@@ -1,12 +1,14 @@
 name: Crash builds 1
 
-# Sanitizer builds that are used to look for crashes. Only for this fork.
+# Builds Node.js once and then relinks it with each patch in leak-patches on
+# its own, so that every fix can be measured separately. Only for this fork.
 
 on:
   push:
     branches: [ci/crash-builds-1]
 
 env:
+  FIXES: buffer-resize deserializer inspector-disconnect lazy-domexception spawn-stdio tls-busy-write vm-compile-function worker-crypto-job worker-heap-snapshot
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'
   CC: sccache clang-19
@@ -14,7 +16,6 @@ env:
   SCCACHE_GHA_ENABLED: 'true'
   SCCACHE_IDLE_TIMEOUT: '0'
   CARGO_BUILD_RUSTC_WRAPPER: sccache
-  ASAN_OPTIONS: detect_leaks=0:intercept_tls_get_addr=0
 
 permissions:
   contents: read
@@ -22,25 +23,15 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 355
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: asan, flags: --enable-asan }
-          - { name: dchecks, flags: --v8-with-dchecks }
-          - { name: release, flags: '' }
-    name: build ${{ matrix.name }}
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
       - name: Install Clang and Ninja
         run: |
           sudo apt-get update
-          sudo apt-get install -y "clang-$CLANG_VERSION" "llvm-$CLANG_VERSION" "libclang-rt-$CLANG_VERSION-dev" ninja-build
+          sudo apt-get install -y "clang-$CLANG_VERSION" "llvm-$CLANG_VERSION" ninja-build
       - name: Install Rust
         run: rustup override set "$RUSTC_VERSION"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -50,31 +41,88 @@ jobs:
       - uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
         with:
           version: v0.19.0
-      - name: Build
-        env:
-          FLAGS: ${{ matrix.flags }}
+      - name: Build without fixes
         run: |
-          ./configure --ninja --v8-enable-temporal-support $FLAGS
+          mkdir -p "$RUNNER_TEMP/binaries"
+          for fix in $FIXES; do git apply --check "leak-patches/$fix.patch"; done
+          ./configure --ninja --v8-enable-temporal-support
           ninja -C out/Release node
-          mkdir "$RUNNER_TEMP/binaries"
-          cp out/Release/node "$RUNNER_TEMP/binaries/node-${{ matrix.name }}"
-          ls -lh "$RUNNER_TEMP/binaries"
+          cp out/Release/node "$RUNNER_TEMP/binaries/node-baseline"
+      - name: Build each fix on its own
+        run: |
+          for fix in $FIXES; do
+            git apply "leak-patches/$fix.patch"
+            ninja -C out/Release node
+            cp out/Release/node "$RUNNER_TEMP/binaries/node-$fix"
+            git apply -R "leak-patches/$fix.patch"
+          done
+      - name: Build all fixes together
+        run: |
+          for fix in $FIXES; do git apply "leak-patches/$fix.patch"; done
+          ninja -C out/Release node
+          cp out/Release/node "$RUNNER_TEMP/binaries/node-all"
+          cp leak-patches/*.patch "$RUNNER_TEMP/binaries"
+          cd "$RUNNER_TEMP/binaries" && sha256sum node-* *.patch | tee SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: node-${{ matrix.name }}
+          name: crash-fix-binaries-1
           path: ${{ runner.temp }}/binaries
+
+  asan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Clang and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "clang-$CLANG_VERSION" "llvm-$CLANG_VERSION" ninja-build
+      - name: Install Rust
+        run: rustup override set "$RUSTC_VERSION"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.15'
+          allow-prereleases: true
+      - uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
+        with:
+          version: v0.19.0
+      - name: Build all fixes with ASAN
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get install -y "libclang-rt-$CLANG_VERSION-dev"
+          for fix in $FIXES; do git apply "leak-patches/$fix.patch"; done
+          ./configure --ninja --v8-enable-temporal-support --enable-asan
+          ninja -C out/Release node
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: node-asan-fixed-1
+          path: out/Release/node
 
   test:
     needs: build
-    if: always()
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        name: [asan, dchecks]
-        run: ['0,5', '1,5', '2,5', '3,5', '4,5']
-    name: test ${{ matrix.name }} ${{ matrix.run }}
+        include:
+          - { binary: buffer-resize, tests: "parallel/test-buffer* parallel/test-string* parallel/test-fs-read*" }
+          - { binary: deserializer, tests: "parallel/test-v8* parallel/test-runner* parallel/test-structuredClone*" }
+          - { binary: inspector-disconnect, tests: "parallel/test-inspector* sequential/test-inspector*" }
+          - { binary: lazy-domexception, tests: "parallel/test-vm* parallel/test-domexc* parallel/test-structuredClone* parallel/test-global* parallel/test-messag*" }
+          - { binary: spawn-stdio, tests: "parallel/test-child* sequential/test-child* parallel/test-cluster*" }
+          - { binary: tls-busy-write, tests: "parallel/test-tls* parallel/test-https* parallel/test-http2*" }
+          - { binary: vm-compile-function, tests: "parallel/test-vm* parallel/test-module*" }
+          - { binary: worker-crypto-job, tests: "parallel/test-crypto* parallel/test-webcrypto* parallel/test-worker*" }
+          - { binary: worker-heap-snapshot, tests: "parallel/test-worker* parallel/test-heap* parallel/test-v8* sequential/test-heap* pummel/test-heap*" }
+          - { binary: all, tests: "parallel", run: "--run=0,4" }
+          - { binary: all, tests: "parallel", run: "--run=1,4" }
+          - { binary: all, tests: "parallel", run: "--run=2,4" }
+          - { binary: all, tests: "parallel", run: "--run=3,4" }
+          - { binary: all, tests: "sequential es-module test-runner client-proxy" }
+    name: test ${{ matrix.binary }} ${{ matrix.run }} ${{ matrix.tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -85,20 +133,38 @@ jobs:
           allow-prereleases: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: node-${{ matrix.name }}
+          name: crash-fix-binaries-1
           path: ${{ runner.temp }}/binaries
-      - name: Test
+      - name: Prepare
         env:
-          NAME: ${{ matrix.name }}
-          RUN: ${{ matrix.run }}
+          BINARY: ${{ matrix.binary }}
         run: |
-          mkdir "$RUNNER_TEMP/bin"
-          cp "$RUNNER_TEMP/binaries/node-$NAME" "$RUNNER_TEMP/bin/node"
-          chmod +x "$RUNNER_TEMP/bin/node"
-          python3 tools/test.py -j 4 -p mono --timeout 240 "--run=$RUN" --flaky-tests=dontcare --shell "$RUNNER_TEMP/bin/node" parallel sequential es-module client-proxy test-runner > "$RUNNER_TEMP/test.log" 2>&1 || true
-          grep -E 'AddressSanitizer|Fatal error|Assertion|CRASHED' "$RUNNER_TEMP/test.log" | sort | uniq -c | head -100
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+          mkdir "$RUNNER_TEMP/fixed" "$RUNNER_TEMP/baseline"
+          cp "$RUNNER_TEMP/binaries/node-$BINARY" "$RUNNER_TEMP/fixed/node"
+          cp "$RUNNER_TEMP/binaries/node-baseline" "$RUNNER_TEMP/baseline/node"
+          chmod +x "$RUNNER_TEMP"/fixed/node "$RUNNER_TEMP"/baseline/node
+          if [ "$BINARY" = all ]; then
+            for fix in $FIXES; do git apply "leak-patches/$fix.patch"; done
+          else
+            git apply "leak-patches/$BINARY.patch"
+          fi
+      - name: New test fails without the fix
+        if: matrix.binary != 'all'
+        env:
+          FIX: ${{ matrix.binary }}
+        run: |
+          for test in $(git apply --numstat -R "leak-patches/$FIX.patch" | awk '$3 ~ /^test\// { print $3 }'); do
+            if python3 tools/test.py --shell "$RUNNER_TEMP/baseline/node" "${test#test/}"; then
+              echo "::error::$test passes without the fix"; exit 1
+            fi
+            python3 tools/test.py --repeat 20 -j 4 --shell "$RUNNER_TEMP/fixed/node" "${test#test/}"
+          done
+      - name: Related tests
         if: always()
-        with:
-          name: test-${{ matrix.name }}-${{ strategy.job-index }}
-          path: ${{ runner.temp }}/test.log
+        env:
+          RUN: ${{ matrix.run }}
+          TESTS: ${{ matrix.tests }}
+        run: |
+          set -f
+          python3 tools/test.py -j 4 -p actions $RUN --flaky-tests=dontcare --shell "$RUNNER_TEMP/fixed/node" $TESTS
+

@@ -1,0 +1,251 @@
+diff --git a/src/heap_utils.cc b/src/heap_utils.cc
+index fa9a9463d7e6..f7ccdb231c9a 100644
+--- a/src/heap_utils.cc
++++ b/src/heap_utils.cc
+@@ -7,6 +7,10 @@
+ #include "stream_base-inl.h"
+ #include "util-inl.h"
+ 
++#include <optional>
++#include <string>
++#include <vector>
++
+ // Copied from https://github.com/nodejs/node/blob/b07dc4d19fdbc15b4f76557dc45b3ce3a43ad0c3/src/util.cc#L36-L41.
+ #ifdef _WIN32
+ #include <io.h>  // _S_IREAD _S_IWRITE
+@@ -285,6 +289,16 @@ class HeapSnapshotStream : public AsyncWrap,
+     StreamBase::AttachToObject(GetObject());
+   }
+ 
++  HeapSnapshotStream(Environment* env,
++                     SerializedHeapSnapshot&& snapshot,
++                     Local<Object> obj)
++      : AsyncWrap(env, obj, AsyncWrap::PROVIDER_HEAPSNAPSHOT),
++        StreamBase(env),
++        serialized_snapshot_(std::move(snapshot)) {
++    MakeWeak();
++    StreamBase::AttachToObject(GetObject());
++  }
++
+   ~HeapSnapshotStream() override {}
+ 
+   int GetChunkSize() override {
+@@ -294,6 +308,7 @@ class HeapSnapshotStream : public AsyncWrap,
+   void EndOfStream() override {
+     EmitRead(UV_EOF);
+     snapshot_.reset();
++    serialized_snapshot_.reset();
+   }
+ 
+   WriteResult WriteAsciiChunk(char* data, int size) override {
+@@ -312,6 +327,17 @@ class HeapSnapshotStream : public AsyncWrap,
+   }
+ 
+   int ReadStart() override {
++    if (serialized_snapshot_.has_value()) {
++      SerializedHeapSnapshot chunks = std::move(*serialized_snapshot_);
++      serialized_snapshot_->clear();
++      for (std::string& chunk : chunks) {
++        WriteAsciiChunk(chunk.data(), static_cast<int>(chunk.size()));
++        // Release the memory early, the chunk was copied.
++        chunk = std::string();
++      }
++      EndOfStream();
++      return 0;
++    }
+     CHECK_NE(snapshot_, nullptr);
+     snapshot_->Serialize(this, HeapSnapshot::kJSON);
+     return 0;
+@@ -332,8 +358,10 @@ class HeapSnapshotStream : public AsyncWrap,
+     UNREACHABLE();
+   }
+ 
+-  bool IsAlive() override { return snapshot_ != nullptr; }
+-  bool IsClosing() override { return snapshot_ == nullptr; }
++  bool IsAlive() override {
++    return snapshot_ != nullptr || serialized_snapshot_.has_value();
++  }
++  bool IsClosing() override { return !IsAlive(); }
+   AsyncWrap* GetAsyncWrap() override { return this; }
+ 
+   void MemoryInfo(MemoryTracker* tracker) const override {
+@@ -341,6 +369,13 @@ class HeapSnapshotStream : public AsyncWrap,
+       tracker->TrackFieldWithSize(
+           "snapshot", sizeof(*snapshot_), "HeapSnapshot");
+     }
++    if (serialized_snapshot_.has_value()) {
++      size_t size = 0;
++      for (const std::string& chunk : *serialized_snapshot_)
++        size += chunk.capacity();
++      tracker->TrackFieldWithSize(
++          "serialized_snapshot", size, "SerializedHeapSnapshot");
++    }
+   }
+ 
+   SET_MEMORY_INFO_NAME(HeapSnapshotStream)
+@@ -348,6 +383,22 @@ class HeapSnapshotStream : public AsyncWrap,
+ 
+  private:
+   HeapSnapshotPointer snapshot_;
++  std::optional<SerializedHeapSnapshot> serialized_snapshot_;
++};
++
++class SerializedHeapSnapshotOutputStream : public v8::OutputStream {
++ public:
++  int GetChunkSize() override { return 65536; }
++  void EndOfStream() override {}
++  WriteResult WriteAsciiChunk(char* data, int size) override {
++    chunks_.emplace_back(data, size);
++    return kContinue;
++  }
++
++  SerializedHeapSnapshot Release() { return std::move(chunks_); }
++
++ private:
++  SerializedHeapSnapshot chunks_;
+ };
+ 
+ inline void TakeSnapshot(Environment* env,
+@@ -399,8 +450,16 @@ void DeleteHeapSnapshot(const HeapSnapshot* snapshot) {
+   const_cast<HeapSnapshot*>(snapshot)->Delete();
+ }
+ 
+-BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
+-    Environment* env, HeapSnapshotPointer&& snapshot) {
++SerializedHeapSnapshot SerializeHeapSnapshot(HeapSnapshotPointer&& snapshot) {
++  HeapSnapshotPointer owned = std::move(snapshot);
++  SerializedHeapSnapshotOutputStream stream;
++  owned->Serialize(&stream, HeapSnapshot::kJSON);
++  return stream.Release();
++}
++
++template <typename Snapshot>
++static BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStreamImpl(
++    Environment* env, Snapshot&& snapshot) {
+   HandleScope scope(env->isolate());
+ 
+   if (env->streambaseoutputstream_constructor_template().IsEmpty()) {
+@@ -424,6 +483,16 @@ BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
+   return MakeBaseObject<HeapSnapshotStream>(env, std::move(snapshot), obj);
+ }
+ 
++BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
++    Environment* env, HeapSnapshotPointer&& snapshot) {
++  return CreateHeapSnapshotStreamImpl(env, std::move(snapshot));
++}
++
++BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
++    Environment* env, SerializedHeapSnapshot&& snapshot) {
++  return CreateHeapSnapshotStreamImpl(env, std::move(snapshot));
++}
++
+ HeapProfiler::HeapSnapshotOptions GetHeapSnapshotOptions(
+     Local<Value> options_value) {
+   CHECK(options_value->IsUint8Array());
+diff --git a/src/node_internals.h b/src/node_internals.h
+index 7025ec21c4b6..78ee60532a21 100644
+--- a/src/node_internals.h
++++ b/src/node_internals.h
+@@ -505,6 +505,14 @@ using HeapSnapshotPointer =
+ 
+ BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
+     Environment* env, HeapSnapshotPointer&& snapshot);
++
++// The JSON representation of a heap snapshot, in chunks. A v8::HeapSnapshot
++// belongs to its isolate and must not be used by other threads or after the
++// isolate was disposed. This can be passed to another thread instead.
++using SerializedHeapSnapshot = std::vector<std::string>;
++SerializedHeapSnapshot SerializeHeapSnapshot(HeapSnapshotPointer&& snapshot);
++BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
++    Environment* env, SerializedHeapSnapshot&& snapshot);
+ }  // namespace heap
+ 
+ node_module napi_module_to_node_module(const napi_module* mod);
+diff --git a/src/node_worker.cc b/src/node_worker.cc
+index 416a9e0cfcfa..bec3aadeedcb 100644
+--- a/src/node_worker.cc
++++ b/src/node_worker.cc
+@@ -1447,19 +1447,23 @@ void Worker::TakeHeapSnapshot(const FunctionCallbackInfo<Value>& args) {
+     heap::HeapSnapshotPointer snapshot{
+         worker_env->isolate()->GetHeapProfiler()->TakeHeapSnapshot(options)};
+     CHECK(snapshot);
++    // The snapshot belongs to the isolate of the worker, which can be disposed
++    // before the parent thread reads the snapshot. Only pass on the JSON.
++    heap::SerializedHeapSnapshot serialized =
++        heap::SerializeHeapSnapshot(std::move(snapshot));
+ 
+     // Here, the worker thread temporarily owns the WorkerHeapSnapshotTaker
+     // object.
+ 
+     env->SetImmediateThreadsafe(
+         [taker = std::move(taker),
+-         snapshot = std::move(snapshot)](Environment* env) mutable {
++         serialized = std::move(serialized)](Environment* env) mutable {
+           HandleScope handle_scope(env->isolate());
+           Context::Scope context_scope(env->context());
+ 
+           AsyncHooks::DefaultTriggerAsyncIdScope trigger_id_scope(taker->get());
+           BaseObjectPtr<AsyncWrap> stream =
+-              heap::CreateHeapSnapshotStream(env, std::move(snapshot));
++              heap::CreateHeapSnapshotStream(env, std::move(serialized));
+           Local<Value> args[] = {stream->object()};
+           taker->get()->MakeCallback(
+               env->ondone_string(), arraysize(args), args);
+diff --git a/test/parallel/test-worker-heap-snapshot-after-exit.js b/test/parallel/test-worker-heap-snapshot-after-exit.js
+new file mode 100644
+index 000000000000..96a9bcd34fdf
+--- /dev/null
++++ b/test/parallel/test-worker-heap-snapshot-after-exit.js
+@@ -0,0 +1,52 @@
++'use strict';
++
++const common = require('../common');
++const assert = require('assert');
++const { once } = require('events');
++const { text } = require('stream/consumers');
++const { Worker } = require('worker_threads');
++
++// The snapshot of a worker must stay readable after the worker has exited.
++
++async function getSnapshotOfExitedWorker() {
++  const worker = new Worker('setInterval(() => {}, 1000);', { eval: true });
++  await once(worker, 'online');
++  const stream = await worker.getHeapSnapshot();
++  await worker.terminate();
++  return stream;
++}
++
++async function testRead() {
++  const stream = await getSnapshotOfExitedWorker();
++  const { snapshot, nodes, strings } = JSON.parse(await text(stream));
++  assert.ok(snapshot.node_count > 0);
++  assert.strictEqual(nodes.length,
++                     snapshot.node_count * snapshot.meta.node_fields.length);
++  assert.ok(strings.length > 0);
++}
++
++async function testDestroy() {
++  const stream = await getSnapshotOfExitedWorker();
++  stream.destroy();
++  await once(stream, 'close');
++}
++
++// The parent of the worker is terminated while it is waiting for the snapshot.
++async function testNested() {
++  const worker = new Worker(`
++    const { parentPort, Worker } = require('worker_threads');
++    const worker = new Worker('setInterval(() => {}, 1000);', { eval: true });
++    worker.on('online', () => {
++      worker.getHeapSnapshot();
++      parentPort.postMessage('started');
++      // Give the nested worker time to take the snapshot.
++      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
++      process.exit();
++    });
++  `, { eval: true });
++  await once(worker, 'message');
++  await once(worker, 'exit');
++}
++
++Promise.all([testRead(), testDestroy(), testNested()])
++  .then(common.mustCall());

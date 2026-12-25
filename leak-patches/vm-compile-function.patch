@@ -1,0 +1,50 @@
+diff --git a/src/node_contextify.cc b/src/node_contextify.cc
+index eda58ee2e64e..33eaa83c9fc7 100644
+--- a/src/node_contextify.cc
++++ b/src/node_contextify.cc
+@@ -1540,7 +1540,15 @@ MaybeLocal<Object> ContextifyFunction::CompileFunctionAndCacheResult(
+ 
+   Local<Function> fn;
+   if (!maybe_fn.ToLocal(&fn)) {
+-    CHECK(try_catch.HasCaught());
++    if (!try_catch.HasCaught()) {
++      // V8 doesn't throw if a parameter is not an identifier or if a context
++      // extension can't be used.
++      THROW_ERR_INVALID_ARG_VALUE(
++          env,
++          "The function could not be compiled because of an invalid parameter "
++          "name or context extension");
++      return {};
++    }
+     if (!try_catch.HasTerminated()) {
+       errors::DecorateErrorStack(env, try_catch);
+     }
+diff --git a/test/parallel/test-vm-compile-function-invalid-params.js b/test/parallel/test-vm-compile-function-invalid-params.js
+new file mode 100644
+index 000000000000..bda80973a6b3
+--- /dev/null
++++ b/test/parallel/test-vm-compile-function-invalid-params.js
+@@ -0,0 +1,23 @@
++'use strict';
++
++require('../common');
++const assert = require('assert');
++const vm = require('vm');
++
++// V8 rejects these without throwing an exception. This must not abort the
++// process.
++const expected = { name: 'TypeError', code: 'ERR_INVALID_ARG_VALUE' };
++
++for (const param of ['', ' ', 'a b', 'a,b', 'a = 1', '...a', '{a}', '\0', '1']) {
++  assert.throws(() => vm.compileFunction('return 1', [param]), expected);
++  assert.throws(() => vm.compileFunction('return 1', ['b', param]), expected);
++}
++
++for (const contextExtension of [new Proxy({}, {})]) {
++  assert.throws(
++    () => vm.compileFunction('return 1', [], {
++      contextExtensions: [contextExtension],
++    }), expected);
++}
++
++assert.strictEqual(vm.compileFunction('return a', ['a'])(1), 1);

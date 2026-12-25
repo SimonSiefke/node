@@ -1,0 +1,142 @@
+diff --git a/src/node_serdes.cc b/src/node_serdes.cc
+index 6a2f11e067a2..523d6f3cd981 100644
+--- a/src/node_serdes.cc
++++ b/src/node_serdes.cc
+@@ -9,6 +9,9 @@ namespace node {
+ 
+ using v8::Array;
+ using v8::ArrayBuffer;
++using v8::ArrayBufferView;
++using v8::BackingStore;
++using v8::BackingStoreInitializationMode;
+ using v8::Context;
+ using v8::Function;
+ using v8::FunctionCallbackInfo;
+@@ -68,7 +71,10 @@ class DeserializerContext : public BaseObject,
+  public:
+   DeserializerContext(Environment* env,
+                       Local<Object> wrap,
+-                      Local<Value> buffer);
++                      Local<ArrayBufferView> buffer,
++                      std::shared_ptr<BackingStore> backing_store,
++                      const uint8_t* data,
++                      size_t length);
+ 
+   ~DeserializerContext() override = default;
+ 
+@@ -89,7 +95,9 @@ class DeserializerContext : public BaseObject,
+   SET_SELF_SIZE(DeserializerContext)
+ 
+  private:
+-  const uint8_t* data_;
++  // Keeps the memory that is read by deserializer_ alive.
++  const std::shared_ptr<BackingStore> backing_store_;
++  const uint8_t* const data_;
+   const size_t length_;
+ 
+   ValueDeserializer deserializer_;
+@@ -287,12 +295,17 @@ void SerializerContext::WriteRawBytes(const FunctionCallbackInfo<Value>& args) {
+   ctx->serializer_.WriteRawBytes(bytes.data(), bytes.length());
+ }
+ 
+-DeserializerContext::DeserializerContext(Environment* env,
+-                                         Local<Object> wrap,
+-                                         Local<Value> buffer)
++DeserializerContext::DeserializerContext(
++    Environment* env,
++    Local<Object> wrap,
++    Local<ArrayBufferView> buffer,
++    std::shared_ptr<BackingStore> backing_store,
++    const uint8_t* data,
++    size_t length)
+   : BaseObject(env, wrap),
+-    data_(reinterpret_cast<const uint8_t*>(Buffer::Data(buffer))),
+-    length_(Buffer::Length(buffer)),
++    backing_store_(std::move(backing_store)),
++    data_(data),
++    length_(length),
+     deserializer_(env->isolate(), data_, length_, this) {
+   object()->Set(env->context(), env->buffer_string(), buffer).Check();
+ 
+@@ -339,7 +352,23 @@ void DeserializerContext::New(const FunctionCallbackInfo<Value>& args) {
+         env, "buffer must be a TypedArray or a DataView");
+   }
+ 
+-  new DeserializerContext(env, args.This(), args[0]);
++  Local<ArrayBufferView> view = args[0].As<ArrayBufferView>();
++  const size_t length = view->ByteLength();
++  std::shared_ptr<BackingStore> store = view->GetBuffer()->GetBackingStore();
++  const uint8_t* data =
++      static_cast<const uint8_t*>(store->Data()) + view->ByteOffset();
++  if (length > 0 && store->IsResizableByUserJavaScript()) {
++    // The memory becomes inaccessible when the ArrayBuffer is made smaller, so
++    // holding on to the backing store is not enough.
++    std::shared_ptr<BackingStore> copy = ArrayBuffer::NewBackingStore(
++        env->isolate(), length, BackingStoreInitializationMode::kUninitialized);
++    memcpy(copy->Data(), data, length);
++    store = std::move(copy);
++    data = static_cast<const uint8_t*>(store->Data());
++  }
++
++  new DeserializerContext(
++      env, args.This(), view, std::move(store), data, length);
+ }
+ 
+ void DeserializerContext::ReadHeader(const FunctionCallbackInfo<Value>& args) {
+diff --git a/test/parallel/test-v8-deserializer-buffer-lifetime.js b/test/parallel/test-v8-deserializer-buffer-lifetime.js
+new file mode 100644
+index 000000000000..1add8d511b93
+--- /dev/null
++++ b/test/parallel/test-v8-deserializer-buffer-lifetime.js
+@@ -0,0 +1,51 @@
++// Flags: --expose-gc
++'use strict';
++
++require('../common');
++const assert = require('assert');
++const v8 = require('v8');
++
++// The process must not crash if the memory passed to a Deserializer is
++// released before everything was read.
++
++const size = 16 * 1024 * 1024;
++const value = [1, 2, 'abc'];
++
++function check(createBuffer, release) {
++  const arrayBuffer = createBuffer();
++  new Uint8Array(arrayBuffer).set(v8.serialize(value));
++  const deserializer = new v8.Deserializer(new Uint8Array(arrayBuffer));
++  release(arrayBuffer, deserializer);
++  globalThis.gc();
++  assert.strictEqual(deserializer.readHeader(), true);
++  assert.deepStrictEqual(deserializer.readValue(), value);
++  return deserializer;
++}
++
++// Resized
++{
++  const deserializer = check(
++    () => new ArrayBuffer(size, { maxByteLength: size }),
++    (arrayBuffer) => arrayBuffer.resize(0));
++  assert.throws(() => deserializer.readRawBytes(1), RangeError);
++}
++
++// Detached
++{
++  const deserializer = check(
++    () => new ArrayBuffer(size),
++    (arrayBuffer) => {
++      structuredClone(arrayBuffer, { transfer: [arrayBuffer] });
++    });
++  assert.throws(() => deserializer.readRawBytes(1), TypeError);
++}
++
++// Not referenced anymore
++check(() => new ArrayBuffer(size), (arrayBuffer, deserializer) => {
++  structuredClone(arrayBuffer, { transfer: [arrayBuffer] });
++  deserializer.buffer = undefined;
++});
++
++// Growable shared memory can only become larger.
++check(() => new SharedArrayBuffer(size, { maxByteLength: size * 2 }),
++      (arrayBuffer) => arrayBuffer.grow(size * 2));
