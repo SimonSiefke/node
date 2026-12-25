@@ -1,0 +1,94 @@
+diff --git a/lib/internal/vm/module.js b/lib/internal/vm/module.js
+index 5701671a99f3..b360f61f3061 100644
+--- a/lib/internal/vm/module.js
++++ b/lib/internal/vm/module.js
+@@ -3,10 +3,9 @@
+ const {
+   Array,
+   ArrayIsArray,
+-  ArrayPrototypeForEach,
+   ArrayPrototypeIndexOf,
+   ArrayPrototypeMap,
+-  ArrayPrototypeSome,
++  ArrayPrototypePush,
+   FunctionPrototypeCall,
+   ObjectDefineProperty,
+   ObjectFreeze,
+@@ -458,19 +457,27 @@ class SourceTextModule extends Module {
+ 
+ class SyntheticModule extends Module {
+   constructor(exportNames, evaluateCallback, options = kEmptyObject) {
+-    if (!ArrayIsArray(exportNames) ||
+-      ArrayPrototypeSome(exportNames, (e) => typeof e !== 'string')) {
++    if (!ArrayIsArray(exportNames)) {
+       throw new ERR_INVALID_ARG_TYPE('exportNames',
+                                      'Array of unique strings',
+                                      exportNames);
+-    } else {
+-      ArrayPrototypeForEach(exportNames, (name, i) => {
+-        if (ArrayPrototypeIndexOf(exportNames, name, i + 1) !== -1) {
+-          throw new ERR_INVALID_ARG_VALUE(`exportNames.${name}`,
+-                                          name,
+-                                          'is duplicated');
+-        }
+-      });
++    }
++    // Use a loop to also reject holes, and a copy so that getters can't return
++    // something else later.
++    const syntheticExportNames = [];
++    for (let i = 0; i < exportNames.length; i++) {
++      const name = exportNames[i];
++      if (typeof name !== 'string') {
++        throw new ERR_INVALID_ARG_TYPE('exportNames',
++                                       'Array of unique strings',
++                                       exportNames);
++      }
++      if (ArrayPrototypeIndexOf(syntheticExportNames, name) !== -1) {
++        throw new ERR_INVALID_ARG_VALUE(`exportNames.${name}`,
++                                        name,
++                                        'is duplicated');
++      }
++      ArrayPrototypePush(syntheticExportNames, name);
+     }
+     validateFunction(evaluateCallback, 'evaluateCallback');
+ 
+@@ -479,7 +486,7 @@ class SyntheticModule extends Module {
+     const { context, identifier } = options;
+ 
+     super({
+-      syntheticExportNames: exportNames,
++      syntheticExportNames,
+       syntheticEvaluationSteps: evaluateCallback,
+       context,
+       identifier,
+diff --git a/test/parallel/test-vm-module-synthetic-export-names.js b/test/parallel/test-vm-module-synthetic-export-names.js
+new file mode 100644
+index 000000000000..62e3f7a35d0f
+--- /dev/null
++++ b/test/parallel/test-vm-module-synthetic-export-names.js
+@@ -0,0 +1,25 @@
++// Flags: --experimental-vm-modules
++'use strict';
++
++require('../common');
++const assert = require('assert');
++const { SyntheticModule } = require('vm');
++
++// Export names that are not strings must not abort the process.
++
++const noop = () => {};
++const expected = { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE' };
++
++assert.throws(() => new SyntheticModule(new Array(1), noop), expected);
++// eslint-disable-next-line no-sparse-arrays
++assert.throws(() => new SyntheticModule(['a', , 'b'], noop), expected);
++
++// Every name is only read once.
++{
++  let reads = 0;
++  const names = ['a'];
++  Object.defineProperty(names, 0, { get: () => (reads++ === 0 ? 'a' : 1) });
++  const module = new SyntheticModule(names, noop);
++  assert.strictEqual(reads, 1);
++  assert.deepStrictEqual(Object.keys(module.namespace), ['a']);
++}

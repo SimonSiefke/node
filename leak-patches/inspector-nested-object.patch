@@ -1,0 +1,176 @@
+diff --git a/deps/v8/src/inspector/v8-inspector-session-impl.cc b/deps/v8/src/inspector/v8-inspector-session-impl.cc
+index c77a6b3868a6..c855f23168cc 100644
+--- a/deps/v8/src/inspector/v8-inspector-session-impl.cc
++++ b/deps/v8/src/inspector/v8-inspector-session-impl.cc
+@@ -188,18 +188,30 @@ protocol::DictionaryValue* V8InspectorSessionImpl::agentState(
+ }
+ 
+ std::unique_ptr<StringBuffer> V8InspectorSessionImpl::serializeForFrontend(
+-    std::unique_ptr<protocol::Serializable> message) {
++    std::unique_ptr<protocol::Serializable> message,
++    std::optional<int> callId) {
+   std::vector<uint8_t> cbor = message->Serialize();
+   DCHECK(CheckCBORMessage(SpanFrom(cbor)).ok());
+   if (use_binary_protocol_) return StringBufferFrom(std::move(cbor));
+   std::vector<uint8_t> json;
+-  CHECK(ConvertCBORToJSON(SpanFrom(cbor), &json).ok());
++  v8_crdtp::Status status = ConvertCBORToJSON(SpanFrom(cbor), &json);
++  if (status.error == v8_crdtp::Error::CBOR_STACK_LIMIT_EXCEEDED &&
++      callId.has_value()) {
++    return serializeForFrontend(
++        v8_crdtp::CreateErrorResponse(
++            callId.value(), v8_crdtp::DispatchResponse::ServerError(
++                                "Failed to convert response to JSON: " +
++                                status.ToASCIIString())),
++        std::nullopt);
++  }
++  CHECK(status.ok());
+   return StringBufferFrom(std::move(json));
+ }
+ 
+ void V8InspectorSessionImpl::SendProtocolResponse(
+     int callId, std::unique_ptr<protocol::Serializable> message) {
+-  m_channel->sendResponse(callId, serializeForFrontend(std::move(message)));
++  m_channel->sendResponse(callId,
++                          serializeForFrontend(std::move(message), callId));
+ }
+ 
+ void V8InspectorSessionImpl::SendProtocolNotification(
+diff --git a/deps/v8/src/inspector/v8-inspector-session-impl.h b/deps/v8/src/inspector/v8-inspector-session-impl.h
+index 4a268be73022..0e41a473be8e 100644
+--- a/deps/v8/src/inspector/v8-inspector-session-impl.h
++++ b/deps/v8/src/inspector/v8-inspector-session-impl.h
+@@ -6,6 +6,7 @@
+ #define V8_INSPECTOR_V8_INSPECTOR_SESSION_IMPL_H_
+ 
+ #include <memory>
++#include <optional>
+ #include <vector>
+ 
+ #include "include/cppgc/macros.h"
+@@ -153,7 +154,8 @@ class V8InspectorSessionImpl : public V8InspectorSession,
+   void FlushProtocolNotifications() override;
+ 
+   std::unique_ptr<StringBuffer> serializeForFrontend(
+-      std::unique_ptr<protocol::Serializable> message);
++      std::unique_ptr<protocol::Serializable> message,
++      std::optional<int> callId = std::nullopt);
+   int m_contextGroupId;
+   int m_sessionId;
+   V8InspectorImpl* m_inspector;
+diff --git a/deps/v8/test/inspector/regress/regress-590989971-expected.txt b/deps/v8/test/inspector/regress/regress-590989971-expected.txt
+new file mode 100644
+index 000000000000..bcce4ecb669d
+--- /dev/null
++++ b/deps/v8/test/inspector/regress/regress-590989971-expected.txt
+@@ -0,0 +1,4 @@
++Tests that serializing deeply nested objects returns an error instead of crashing.
++deep 200: error -32000: Failed to convert response to JSON: CBOR: stack limit exceeded at position <pos>
++returnByValue 350: error -32000: Failed to convert response to JSON: CBOR: stack limit exceeded at position <pos>
++deep 90: ok
+diff --git a/deps/v8/test/inspector/regress/regress-590989971.js b/deps/v8/test/inspector/regress/regress-590989971.js
+new file mode 100644
+index 000000000000..3b9eff2e8780
+--- /dev/null
++++ b/deps/v8/test/inspector/regress/regress-590989971.js
+@@ -0,0 +1,49 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++const {Protocol} = InspectorTest.start(
++    'Tests that serializing deeply nested objects returns an error instead of crashing.');
++
++function makeNestedObjectExpression(depth) {
++  return `(() => {
++    const root = {};
++    let object = root;
++    for (let i = 0; i < ${depth}; i++) object = object.next = {i};
++    return root;
++  })()`;
++}
++
++function logResult(label, response) {
++  if (response.error) {
++    const message = response.error.message.replace(
++        /at position \d+/, 'at position <pos>');
++    InspectorTest.log(`${label}: error ${response.error.code}: ${message}`);
++  } else {
++    InspectorTest.log(`${label}: ok`);
++  }
++}
++
++(async () => {
++  // CBOR-to-JSON conversion enforces a 300-level nesting limit (kStackLimit).
++  // Deep serialization emits 3 CBOR containers per JS object level (the
++  // {type, value} map, the value array, and the [key, value] entry array), so
++  // 200 levels exceed the 300-level limit.
++  logResult('deep 200', await Protocol.Runtime.evaluate({
++    expression: makeNestedObjectExpression(200),
++    serializationOptions: {serialization: 'deep'},
++  }));
++  // returnByValue emits 1 CBOR map per JS object level, so 350 levels exceed
++  // the 300-level limit.
++  logResult('returnByValue 350', await Protocol.Runtime.evaluate({
++    expression: makeNestedObjectExpression(350),
++    returnByValue: true,
++  }));
++  // 90 levels produce ~270 CBOR containers, which stays within the 300-level
++  // limit.
++  logResult('deep 90', await Protocol.Runtime.evaluate({
++    expression: makeNestedObjectExpression(90),
++    serializationOptions: {serialization: 'deep'},
++  }));
++  InspectorTest.completeTest();
++})();
+diff --git a/test/parallel/test-inspector-evaluate-nested-object.js b/test/parallel/test-inspector-evaluate-nested-object.js
+new file mode 100644
+index 000000000000..0652140094d2
+--- /dev/null
++++ b/test/parallel/test-inspector-evaluate-nested-object.js
+@@ -0,0 +1,45 @@
++'use strict';
++
++// Evaluating to a deeply nested object must fail with a protocol error instead
++// of aborting the process.
++
++const common = require('../common');
++common.skipIfInspectorDisabled();
++
++const assert = require('assert');
++const { Session } = require('inspector');
++
++function nest(depth) {
++  const root = {};
++  let object = root;
++  for (let i = 0; i < depth; i++) object = object.next = {};
++  return root;
++}
++
++const session = new Session();
++session.connect();
++globalThis.nest = nest;
++
++const deep = { serializationOptions: { serialization: 'deep' } };
++
++session.post('Runtime.evaluate', {
++  expression: 'nest(200)',
++  returnByValue: true,
++}, common.mustSucceed(({ result }) => {
++  assert.deepStrictEqual(result.value, nest(200));
++}));
++
++for (const params of [
++  { expression: 'nest(350)', returnByValue: true },
++  { expression: 'nest(200)', ...deep },
++]) {
++  session.post('Runtime.evaluate', params, common.mustCall((error) => {
++    assert.match(error.message, /Failed to convert response to JSON/);
++  }));
++}
++
++// The session still works.
++session.post('Runtime.evaluate', { expression: '1 + 1' },
++             common.mustSucceed(({ result }) => {
++               assert.strictEqual(result.value, 2);
++             }));

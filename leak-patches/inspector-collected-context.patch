@@ -1,0 +1,742 @@
+diff --git a/deps/v8/src/inspector/injected-script.cc b/deps/v8/src/inspector/injected-script.cc
+index af9ccaa2e2eb..5ccc538f2741 100644
+--- a/deps/v8/src/inspector/injected-script.cc
++++ b/deps/v8/src/inspector/injected-script.cc
+@@ -40,6 +40,7 @@
+ #include "include/v8-function.h"
+ #include "include/v8-inspector.h"
+ #include "include/v8-microtask-queue.h"
++#include "include/v8-platform.h"
+ #include "src/debug/debug-interface.h"
+ #include "src/inspector/custom-preview.h"
+ #include "src/inspector/inspected-context.h"
+@@ -165,45 +166,43 @@ class InjectedScript::ProtocolPromiseHandler {
+     PromiseHandlerTracker::Id handlerId =
+         static_cast<PromiseHandlerTracker::Id>(
+             info.DataV2().As<v8::Value>().As<v8::Number>()->Value());
+-    PromiseHandlerTracker& handlerTracker =
+-        static_cast<V8InspectorImpl*>(
+-            v8::debug::GetInspector(info.GetIsolate()))
+-            ->promiseHandlerTracker();
++    V8InspectorImpl* inspector = static_cast<V8InspectorImpl*>(
++        v8::debug::GetInspector(info.GetIsolate()));
+     // We currently store the handlers with the inspector. In rare cases the
+     // inspector dies (discarding the handler) with the micro task queue
+     // running after. Don't do anything in that case.
+-    ProtocolPromiseHandler* handler = handlerTracker.get(handlerId);
++    if (!inspector) return;
++    std::unique_ptr<ProtocolPromiseHandler> handler =
++        inspector->promiseHandlerTracker().take(handlerId);
+     if (!handler) return;
+     v8::Local<v8::Value> value =
+         info.Length() > 0 ? info[0]
+                           : v8::Undefined(info.GetIsolate()).As<v8::Value>();
+     handler->thenCallback(value);
+-    handlerTracker.discard(handlerId,
+-                           PromiseHandlerTracker::DiscardReason::kFulfilled);
+   }
+ 
+   static void catchCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+     PromiseHandlerTracker::Id handlerId =
+         static_cast<PromiseHandlerTracker::Id>(
+             info.DataV2().As<v8::Value>().As<v8::Number>()->Value());
+-    PromiseHandlerTracker& handlerTracker =
+-        static_cast<V8InspectorImpl*>(
+-            v8::debug::GetInspector(info.GetIsolate()))
+-            ->promiseHandlerTracker();
++    V8InspectorImpl* inspector = static_cast<V8InspectorImpl*>(
++        v8::debug::GetInspector(info.GetIsolate()));
+     // We currently store the handlers with the inspector. In rare cases the
+     // inspector dies (discarding the handler) with the micro task queue
+     // running after. Don't do anything in that case.
+-    ProtocolPromiseHandler* handler = handlerTracker.get(handlerId);
++    if (!inspector) return;
++    std::unique_ptr<ProtocolPromiseHandler> handler =
++        inspector->promiseHandlerTracker().take(handlerId);
+     if (!handler) return;
+     v8::Local<v8::Value> value =
+         info.Length() > 0 ? info[0]
+                           : v8::Undefined(info.GetIsolate()).As<v8::Value>();
+     handler->catchCallback(value);
+-    handlerTracker.discard(handlerId,
+-                           PromiseHandlerTracker::DiscardReason::kFulfilled);
+   }
+ 
+-  ProtocolPromiseHandler(V8InspectorSessionImpl* session,
++  ProtocolPromiseHandler(PromiseHandlerTracker::Id id,
++                         std::weak_ptr<PromiseHandlerTracker*> tracker,
++                         V8InspectorSessionImpl* session,
+                          int executionContextId, const String16& objectGroup,
+                          std::unique_ptr<WrapOptions> wrapOptions,
+                          bool replMode,
+@@ -217,31 +216,54 @@ class InjectedScript::ProtocolPromiseHandler {
+         m_wrapOptions(std::move(wrapOptions)),
+         m_replMode(replMode),
+         m_callback(std::move(callback)),
+-        m_evaluationResult(m_inspector->isolate(), evaluationResult) {}
++        m_evaluationResult(m_inspector->isolate(), evaluationResult),
++        m_id(id),
++        m_tracker(std::move(tracker)) {}
++
++  class DiscardCollectedPromiseTask final : public v8::Task {
++   public:
++    DiscardCollectedPromiseTask(std::weak_ptr<PromiseHandlerTracker*> tracker,
++                                PromiseHandlerTracker::Id id)
++        : m_tracker(std::move(tracker)), m_id(id) {}
++
++    void Run() override {
++      auto tracker = m_tracker.lock();
++      if (!tracker || !*tracker) return;
++      (*tracker)->discard(
++          m_id, PromiseHandlerTracker::DiscardReason::kPromiseCollected);
++    }
++
++   private:
++    std::weak_ptr<PromiseHandlerTracker*> m_tracker;
++    PromiseHandlerTracker::Id m_id;
++  };
+ 
+-  void makeWeak(PromiseHandlerTracker::Id id) {
+-    if (m_isActive || m_evaluationResult.IsEmpty() ||
+-        m_evaluationResult.IsWeak()) {
++  void makeWeak() {
++    if (m_evaluationResult.IsEmpty() || m_evaluationResult.IsWeak()) {
+       return;
+     }
+-    m_evaluationResult.SetWeak(reinterpret_cast<PromiseHandlerTracker::Id*>(id),
+-                               cleanup, v8::WeakCallbackType::kParameter);
++    m_evaluationResult.SetWeak(this, cleanup, v8::WeakCallbackType::kParameter);
+   }
+ 
+   static void cleanup(
+-      const v8::WeakCallbackInfo<PromiseHandlerTracker::Id>& data) {
+-    auto id = reinterpret_cast<PromiseHandlerTracker::Id>(data.GetParameter());
+-    PromiseHandlerTracker& handlerTracker =
+-        static_cast<V8InspectorImpl*>(
+-            v8::debug::GetInspector(data.GetIsolate()))
+-            ->promiseHandlerTracker();
+-    // {discard} deletes the {ProtocolPromiseHandler} which resets the handle.
+-    handlerTracker.discard(
+-        id, PromiseHandlerTracker::DiscardReason::kPromiseCollected);
++      const v8::WeakCallbackInfo<ProtocolPromiseHandler>& data) {
++    ProtocolPromiseHandler* handler = data.GetParameter();
++    handler->m_evaluationResult.Reset();
++    // Skip posting if ~PromiseHandlerTracker already invalidated the token.
++    if (handler->m_tracker.expired()) return;
++    // Defer sending the CDP response out of the GC pause. If no platform or
++    // foreground task runner is available, leave the handler in
++    // m_promiseHandlers until ~PromiseHandlerTracker tears it down.
++    v8::Platform* platform = v8::debug::GetCurrentPlatform();
++    if (!platform) return;
++    std::shared_ptr<v8::TaskRunner> taskRunner =
++        platform->GetForegroundTaskRunner(data.GetIsolate());
++    if (!taskRunner) return;
++    taskRunner->PostTask(std::make_unique<DiscardCollectedPromiseTask>(
++        handler->m_tracker, handler->m_id));
+   }
+ 
+   void thenCallback(v8::Local<v8::Value> value) {
+-    m_isActive = true;
+     // We don't need the m_evaluationResult in the `thenCallback`, but we also
+     // don't want `cleanup` running in case we re-enter JS.
+     m_evaluationResult.Reset();
+@@ -289,7 +311,6 @@ class InjectedScript::ProtocolPromiseHandler {
+   }
+ 
+   void catchCallback(v8::Local<v8::Value> result) {
+-    m_isActive = true;
+     // Hold strongly onto m_evaluationResult now to prevent `cleanup` from
+     // running in case any code below triggers GC.
+     if (m_evaluationResult.IsWeak()) m_evaluationResult.ClearWeak<void>();
+@@ -398,9 +419,10 @@ class InjectedScript::ProtocolPromiseHandler {
+   String16 m_objectGroup;
+   std::unique_ptr<WrapOptions> m_wrapOptions;
+   bool m_replMode;
+-  bool m_isActive = false;
+   std::weak_ptr<EvaluateCallback> m_callback;
+   v8::Global<v8::Promise> m_evaluationResult;
++  const PromiseHandlerTracker::Id m_id;
++  const std::weak_ptr<PromiseHandlerTracker*> m_tracker;
+ };
+ 
+ InjectedScript::InjectedScript(InspectedContext* context, int sessionId)
+@@ -1175,6 +1197,11 @@ Response InjectedScript::Scope::initialize() {
+   Response response = findInjectedScript(session);
+   if (!response.IsSuccess()) return response;
+   m_context = m_injectedScript->context()->context();
++  if (m_context.IsEmpty()) {
++    m_injectedScript.reset();
++    m_inspectedContext.reset();
++    return Response::ServerError("Cannot find context with specified id");
++  }
+   m_context->Enter();
+   if (m_allowEval) m_context->AllowCodeGenerationFromStrings(true);
+   return Response::Success();
+@@ -1350,69 +1377,77 @@ void InjectedScript::unbindObject(int id) {
+   m_idToObjectGroupName.erase(id);
+ }
+ 
+-PromiseHandlerTracker::PromiseHandlerTracker() = default;
++PromiseHandlerTracker::PromiseHandlerTracker()
++    : m_self(std::make_shared<PromiseHandlerTracker*>(this)) {}
+ 
+-PromiseHandlerTracker::~PromiseHandlerTracker() { discardAll(); }
++PromiseHandlerTracker::~PromiseHandlerTracker() {
++  *m_self = nullptr;
++  m_self.reset();
++  discardAll();
++}
+ 
+ template <typename... Args>
+ PromiseHandlerTracker::Id PromiseHandlerTracker::create(Args&&... args) {
+   Id id = m_lastUsedId++;
+   InjectedScript::ProtocolPromiseHandler* handler =
+-      new InjectedScript::ProtocolPromiseHandler(std::forward<Args>(args)...);
++      new InjectedScript::ProtocolPromiseHandler(id, m_self,
++                                                 std::forward<Args>(args)...);
+   m_promiseHandlers.emplace(id, handler);
+   return id;
+ }
+ 
+ void PromiseHandlerTracker::discard(Id id, DiscardReason reason) {
+-  auto iter = m_promiseHandlers.find(id);
+-  CHECK_NE(iter, m_promiseHandlers.end());
+-  InjectedScript::ProtocolPromiseHandler* handler = iter->second.get();
++  std::unique_ptr<InjectedScript::ProtocolPromiseHandler> handler = take(id);
++  if (!handler) {
++    // A deferred kPromiseCollected task can run after the promise settled
++    // via a queued microtask and already took this entry.
++    DCHECK_EQ(reason, DiscardReason::kPromiseCollected);
++    return;
++  }
+ 
+   switch (reason) {
+     case DiscardReason::kPromiseCollected:
+-      sendFailure(handler, Response::ServerError("Promise was collected"));
++      sendFailure(handler.get(),
++                  Response::ServerError("Promise was collected"));
+       break;
+     case DiscardReason::kTearDown:
+-      sendFailure(handler, Response::ServerError(
+-                               "Tearing down inspector/session/context"));
+-      break;
+-    case DiscardReason::kFulfilled:
+-      // Do nothing.
++      sendFailure(handler.get(), Response::ServerError(
++                                     "Tearing down inspector/session/context"));
+       break;
+   }
+-
+-  m_promiseHandlers.erase(id);
+ }
+ 
+-InjectedScript::ProtocolPromiseHandler* PromiseHandlerTracker::get(
+-    Id id) const {
++std::unique_ptr<InjectedScript::ProtocolPromiseHandler>
++PromiseHandlerTracker::take(Id id) {
+   auto iter = m_promiseHandlers.find(id);
+   if (iter == m_promiseHandlers.end()) return nullptr;
+-
+-  return iter->second.get();
++  std::unique_ptr<InjectedScript::ProtocolPromiseHandler> handler =
++      std::move(iter->second);
++  m_promiseHandlers.erase(iter);
++  return handler;
+ }
+ 
+ void PromiseHandlerTracker::makeWeakForContext(int executionContextId) {
+-  for (auto& [id, handler] : m_promiseHandlers) {
+-    if (handler->m_executionContextId == executionContextId) {
+-      handler->makeWeak(id);
++  for (auto& entry : m_promiseHandlers) {
++    if (entry.second->m_executionContextId == executionContextId) {
++      entry.second->makeWeak();
+     }
+   }
+ }
+ 
+ void PromiseHandlerTracker::makeWeakForObjectGroup(
+     int sessionId, const String16& objectGroup) {
+-  for (auto& [id, handler] : m_promiseHandlers) {
+-    if (handler->m_sessionId == sessionId &&
+-        handler->m_objectGroup == objectGroup) {
+-      handler->makeWeak(id);
++  for (auto& entry : m_promiseHandlers) {
++    if (entry.second->m_sessionId == sessionId &&
++        entry.second->m_objectGroup == objectGroup) {
++      entry.second->makeWeak();
+     }
+   }
+ }
+ 
+ void PromiseHandlerTracker::makeWeakForSession(int sessionId) {
+-  for (auto& [id, handler] : m_promiseHandlers) {
+-    if (handler->m_sessionId == sessionId) handler->makeWeak(id);
++  for (auto& entry : m_promiseHandlers) {
++    if (entry.second->m_sessionId == sessionId) entry.second->makeWeak();
+   }
+ }
+ 
+@@ -1423,10 +1458,14 @@ void PromiseHandlerTracker::sendFailure(
+   V8InspectorSessionImpl* session =
+       inspector->sessionById(handler->m_contextGroupId, handler->m_sessionId);
+   if (!session) return;
+-  InjectedScript::ContextScope scope(session, handler->m_executionContextId);
+-  Response res = scope.initialize();
+-  if (!res.IsSuccess()) return;
+-  EvaluateCallback::sendFailure(handler->m_callback, scope.injectedScript(),
++  V8InspectorSessionImpl::KeepSessionAliveScope keepAlive(*session);
++  std::shared_ptr<InspectedContext> inspectedContext = inspector->getContext(
++      handler->m_contextGroupId, handler->m_executionContextId);
++  if (!inspectedContext) return;
++  std::shared_ptr<InjectedScript> injectedScript =
++      inspectedContext->getInjectedScript(handler->m_sessionId);
++  if (!injectedScript) return;
++  EvaluateCallback::sendFailure(handler->m_callback, injectedScript.get(),
+                                 response);
+ }
+ 
+diff --git a/deps/v8/src/inspector/injected-script.h b/deps/v8/src/inspector/injected-script.h
+index 052326ede886..ee93cfb3df75 100644
+--- a/deps/v8/src/inspector/injected-script.h
++++ b/deps/v8/src/inspector/injected-script.h
+@@ -296,12 +296,11 @@ class PromiseHandlerTracker {
+   void operator=(const PromiseHandlerTracker&) = delete;
+   ~PromiseHandlerTracker();
+ 
+-  // Any reason other then kFulfilled will send a CDP error response as to
+-  // not keep the request pending forever. Depending on when the
+-  // {PromiseHandlerTracker} is destructed, the {EvaluateCallback} might
+-  // already be dead and we can't send the error response (but that's fine).
++  // Discarding a handler sends a CDP error response so the request does not
++  // stay pending forever. Depending on when the {PromiseHandlerTracker} is
++  // destructed, the {EvaluateCallback} might already be dead and we can't
++  // send the error response (but that's fine).
+   enum class DiscardReason {
+-    kFulfilled,
+     kPromiseCollected,
+     kTearDown,
+   };
+@@ -310,7 +309,7 @@ class PromiseHandlerTracker {
+   template <typename... Args>
+   Id create(Args&&... args);
+   void discard(Id id, DiscardReason reason);
+-  InjectedScript::ProtocolPromiseHandler* get(Id id) const;
++  std::unique_ptr<InjectedScript::ProtocolPromiseHandler> take(Id id);
+   void makeWeakForContext(int executionContextId);
+   void makeWeakForObjectGroup(int sessionId, const String16& objectGroup);
+   void makeWeakForSession(int sessionId);
+@@ -320,6 +319,11 @@ class PromiseHandlerTracker {
+                    const protocol::DispatchResponse& response) const;
+   void discardAll();
+ 
++  // Guards deferred collected-promise tasks against inspector destruction or
++  // recreation on the same isolate (where m_lastUsedId restarts at 1), and
++  // avoids storing a raw v8::Isolate* when the task runner outlives the
++  // isolate.
++  std::shared_ptr<PromiseHandlerTracker*> m_self;
+   std::map<Id, std::unique_ptr<InjectedScript::ProtocolPromiseHandler>>
+       m_promiseHandlers;
+   Id m_lastUsedId = 1;
+diff --git a/deps/v8/test/unittests/inspector/inspector-unittest.cc b/deps/v8/test/unittests/inspector/inspector-unittest.cc
+index addd8d6b414a..fb320a145877 100644
+--- a/deps/v8/test/unittests/inspector/inspector-unittest.cc
++++ b/deps/v8/test/unittests/inspector/inspector-unittest.cc
+@@ -7,6 +7,12 @@
+ #include <span>
+ #include <string>
+ 
++#include "include/cppgc/allocation.h"
++#include "include/cppgc/garbage-collected.h"
++#include "include/cppgc/heap-state.h"
++#include "include/cppgc/member.h"
++#include "include/cppgc/persistent.h"
++#include "include/v8-cppgc.h"
+ #include "include/v8-external.h"
+ #include "include/v8-function.h"
+ #include "include/v8-inspector.h"
+@@ -2037,5 +2043,314 @@ TEST_F(InspectorTest, DestroyInspectorBeforeNearHeapLimitInterrupt) {
+     }
+   }
+ }
++
++class InspectorPromiseCollectionTest : public TestWithHeapInternalsAndContext {
++ protected:
++  void CollectGarbageWithoutStack() {
++    DisableConservativeStackScanningScopeForTesting no_stack_scanning(heap());
++    InvokeAtomicMajorGC();
++    if (v8::CppHeap* cpp_heap = v8_isolate()->GetCppHeap()) {
++      cpp_heap->FinishSweepingForTesting();
++    }
++  }
++};
++
++namespace {
++
++class OilpanChild final : public cppgc::GarbageCollected<OilpanChild> {
++ public:
++  explicit OilpanChild(std::shared_ptr<bool> destroyed)
++      : destroyed_(std::move(destroyed)) {}
++  ~OilpanChild() { *destroyed_ = true; }
++  void Trace(cppgc::Visitor*) const {}
++
++ private:
++  std::shared_ptr<bool> destroyed_;
++};
++
++class OilpanHolder final : public cppgc::GarbageCollected<OilpanHolder> {
++ public:
++  void SetChild(OilpanChild* child) { child_ = child; }
++  OilpanChild* child() const { return child_.Get(); }
++  void Trace(cppgc::Visitor* visitor) const { visitor->Trace(child_); }
++
++ private:
++  cppgc::Member<OilpanChild> child_;
++};
++
++class CallbackChannel : public V8Inspector::Channel {
++ public:
++  explicit CallbackChannel(
++      std::function<void(int, const std::string&)> on_response = {})
++      : on_response_(std::move(on_response)) {}
++  ~CallbackChannel() override = default;
++
++  void sendResponse(int callId,
++                    std::unique_ptr<StringBuffer> message) override {
++    std::string response = toString16(message->string()).utf8();
++    responses_[callId].push_back(response);
++    if (on_response_) on_response_(callId, response);
++  }
++  void sendNotification(std::unique_ptr<StringBuffer> message) override {}
++  void flushProtocolNotifications() override {}
++
++  const std::vector<std::string>& responsesFor(int callId) {
++    return responses_[callId];
++  }
++
++ private:
++  std::function<void(int, const std::string&)> on_response_;
++  std::unordered_map<int, std::vector<std::string>> responses_;
++};
++
++}  // namespace
++
++TEST_F(InspectorPromiseCollectionTest,
++       CollectedPromiseResponseDeferredOutOfGC) {
++  v8::Isolate* isolate = v8_isolate();
++  v8::CppHeap* cpp_heap = isolate->GetCppHeap();
++  ASSERT_NE(cpp_heap, nullptr);
++
++  auto child_destroyed = std::make_shared<bool>(false);
++  cppgc::Persistent<OilpanHolder> holder =
++      cppgc::MakeGarbageCollected<OilpanHolder>(
++          cpp_heap->GetAllocationHandle());
++
++  bool saw_eval_response = false;
++  CallbackChannel channel([&](int call_id, const std::string& response) {
++    if (call_id != 1) return;
++    saw_eval_response = true;
++    EXPECT_EQ(Heap::NOT_IN_GC, i_isolate()->heap()->gc_state());
++    EXPECT_FALSE(
++        cppgc::subtle::HeapState::IsInAtomicPause(cpp_heap->GetHeapHandle()));
++    // Allocating an Oilpan object and storing it in a live object must survive
++    // the GC cycle rather than being swept as unmarked.
++    holder->SetChild(cppgc::MakeGarbageCollected<OilpanChild>(
++        cpp_heap->GetAllocationHandle(), child_destroyed));
++  });
++
++  v8_inspector::V8InspectorClient client;
++  std::unique_ptr<V8Inspector> inspector =
++      V8Inspector::create(isolate, &client);
++  inspector->contextCreated(V8ContextInfo(v8_context(), 1, StringView()));
++  std::unique_ptr<V8InspectorSession> session = inspector->connect(
++      1, &channel, toStringView("{}"), V8Inspector::kFullyTrusted);
++
++  {
++    v8::HandleScope inner_scope(isolate);
++    session->dispatchProtocolMessage(Utf8View(
++        R"json({"id":1,"method":"Runtime.evaluate","params":{"expression":"await new Promise(() => {})","replMode":true,"objectGroup":"console","contextId":1}})json"));
++    session->dispatchProtocolMessage(Utf8View(
++        R"({"id":2,"method":"Runtime.releaseObjectGroup","params":{"objectGroup":"console"}})"));
++  }
++  ASSERT_FALSE(saw_eval_response);
++
++  CollectGarbageWithoutStack();
++  // The response must not be sent synchronously inside the GC pause.
++  EXPECT_FALSE(saw_eval_response);
++
++  EmptyMessageQueues();
++  EXPECT_TRUE(saw_eval_response);
++  ASSERT_EQ(1u, channel.responsesFor(1).size());
++  EXPECT_NE(channel.responsesFor(1)[0].find("Promise was collected"),
++            std::string::npos)
++      << channel.responsesFor(1)[0];
++  EXPECT_NE(holder->child(), nullptr);
++  EXPECT_FALSE(*child_destroyed);
++
++  // Confirm the newly allocated Oilpan object survives a subsequent GC and is
++  // collected only once unreachable.
++  CollectGarbageWithoutStack();
++  EXPECT_FALSE(*child_destroyed);
++  holder.Clear();
++  CollectGarbageWithoutStack();
++  EXPECT_TRUE(*child_destroyed);
++}
++
++TEST_F(InspectorPromiseCollectionTest,
++       CollectedPromiseTaskAfterInspectorDestroyAndRecreate) {
++  v8::Isolate* isolate = v8_isolate();
++  v8_inspector::V8InspectorClient client;
++
++  {
++    CallbackChannel channel1;
++    std::unique_ptr<V8Inspector> inspector1 =
++        V8Inspector::create(isolate, &client);
++    inspector1->contextCreated(V8ContextInfo(v8_context(), 1, StringView()));
++    std::unique_ptr<V8InspectorSession> session1 = inspector1->connect(
++        1, &channel1, toStringView("{}"), V8Inspector::kFullyTrusted);
++
++    {
++      v8::HandleScope inner_scope(isolate);
++      session1->dispatchProtocolMessage(Utf8View(
++          R"json({"id":1,"method":"Runtime.evaluate","params":{"expression":"await new Promise(() => {})","replMode":true,"objectGroup":"console","contextId":1}})json"));
++      session1->dispatchProtocolMessage(Utf8View(
++          R"({"id":2,"method":"Runtime.releaseObjectGroup","params":{"objectGroup":"console"}})"));
++    }
++    ASSERT_TRUE(channel1.responsesFor(1).empty());
++
++    CollectGarbageWithoutStack();
++    // Destroy session1 and inspector1 before pumping the queued task.
++  }
++
++  // Recreate a new inspector on the same isolate; its PromiseHandlerTracker
++  // starts handler IDs from 1 again.
++  CallbackChannel channel2;
++  std::unique_ptr<V8Inspector> inspector2 =
++      V8Inspector::create(isolate, &client);
++  inspector2->contextCreated(V8ContextInfo(v8_context(), 1, StringView()));
++  std::unique_ptr<V8InspectorSession> session2 = inspector2->connect(
++      1, &channel2, toStringView("{}"), V8Inspector::kFullyTrusted);
++
++  {
++    v8::HandleScope inner_scope(isolate);
++    session2->dispatchProtocolMessage(Utf8View(
++        R"({"id":10,"method":"Runtime.evaluate","params":{"expression":"await new Promise(r => globalThis.resolve2 = r); 42","replMode":true,"contextId":1}})"));
++  }
++  ASSERT_TRUE(channel2.responsesFor(10).empty());
++
++  // Pumping the stale task from inspector1 must neither UAF nor discard
++  // inspector2's handler with matching ID 1.
++  EmptyMessageQueues();
++  EXPECT_TRUE(channel2.responsesFor(10).empty());
++
++  {
++    v8::HandleScope inner_scope(isolate);
++    RunJS("globalThis.resolve2();");
++    isolate->PerformMicrotaskCheckpoint();
++  }
++  ASSERT_EQ(1u, channel2.responsesFor(10).size());
++  EXPECT_NE(channel2.responsesFor(10)[0].find("\"value\":42"),
++            std::string::npos);
++}
++
++TEST_F(InspectorPromiseCollectionTest, CollectedPromiseAndContextInSameGC) {
++  v8::Isolate* isolate = v8_isolate();
++  v8_inspector::V8InspectorClient client;
++  CallbackChannel channel;
++
++  std::unique_ptr<V8Inspector> inspector =
++      V8Inspector::create(isolate, &client);
++  std::unique_ptr<V8InspectorSession> session = inspector->connect(
++      1, &channel, toStringView("{}"), V8Inspector::kFullyTrusted);
++
++  {
++    v8::HandleScope inner_scope(isolate);
++    v8::Local<v8::Context> temp_context = v8::Context::New(isolate);
++    inspector->contextCreated(V8ContextInfo(temp_context, 1, StringView()));
++    session->dispatchProtocolMessage(Utf8View(
++        R"json({"id":1,"method":"Runtime.evaluate","params":{"expression":"await new Promise(() => {})","replMode":true,"objectGroup":"console","contextId":1}})json"));
++    session->dispatchProtocolMessage(Utf8View(
++        R"({"id":2,"method":"Runtime.releaseObjectGroup","params":{"objectGroup":"console"}})"));
++  }
++  ASSERT_TRUE(channel.responsesFor(1).empty());
++
++  // Both temp_context and the weak evaluation promise become unreachable and
++  // are collected in the same GC.
++  CollectGarbageWithoutStack();
++
++  // Before ContextCollectedCallbacks runs, InspectedContext still exists with
++  // an empty v8::Context handle; Scope::initialize must return an error rather
++  // than crashing on Enter().
++  {
++    v8::HandleScope inner_scope(isolate);
++    session->dispatchProtocolMessage(Utf8View(
++        R"({"id":3,"method":"Runtime.evaluate","params":{"expression":"1","contextId":1}})"));
++  }
++  ASSERT_EQ(1u, channel.responsesFor(3).size());
++  EXPECT_NE(channel.responsesFor(3)[0].find("Cannot find context"),
++            std::string::npos);
++
++  // Pumping foreground tasks runs both ContextCollectedCallbacks and
++  // DiscardCollectedPromiseTask; call 1 must get exactly one error response.
++  EmptyMessageQueues();
++  ASSERT_EQ(1u, channel.responsesFor(1).size());
++  const std::string& resp = channel.responsesFor(1)[0];
++  EXPECT_TRUE(resp.find("Promise was collected") != std::string::npos ||
++              resp.find("Execution context was destroyed.") !=
++                  std::string::npos)
++      << resp;
++}
++
++TEST_F(InspectorPromiseCollectionTest,
++       CollectedPromiseSettledWithNestedTaskPumpInCallback) {
++  v8::Isolate* isolate = v8_isolate();
++  isolate->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
++
++  struct PumpContext {
++    InspectorPromiseCollectionTest* test;
++    bool called = false;
++    bool pumped_task = false;
++  } pump_ctx{this, false, false};
++
++  {
++    v8::HandleScope inner_scope(isolate);
++    v8::Local<v8::Function> pump_fn =
++        v8::Function::New(
++            v8_context(),
++            [](const v8::FunctionCallbackInfo<v8::Value>& info) {
++              auto* ctx = GetData<PumpContext>(info);
++              ctx->called = true;
++              while (v8::platform::PumpMessageLoop(ctx->test->platform(),
++                                                   info.GetIsolate())) {
++                ctx->pumped_task = true;
++              }
++            },
++            MakeData(isolate, &pump_ctx))
++            .ToLocalChecked();
++    v8_context()
++        ->Global()
++        ->Set(v8_context(), NewString("pumpTasks"), pump_fn)
++        .Check();
++  }
++
++  v8_inspector::V8InspectorClient client;
++  CallbackChannel channel;
++  std::unique_ptr<V8Inspector> inspector =
++      V8Inspector::create(isolate, &client);
++  inspector->contextCreated(V8ContextInfo(v8_context(), 1, StringView()));
++  std::unique_ptr<V8InspectorSession> session = inspector->connect(
++      1, &channel, toStringView("{}"), V8Inspector::kFullyTrusted);
++
++  {
++    v8::HandleScope inner_scope(isolate);
++    session->dispatchProtocolMessage(Utf8View(
++        R"json({"id":1,"method":"Runtime.evaluate","params":{"expression":"new Promise(r => { globalThis.resolvePromise = r; })","awaitPromise":true,"returnByValue":true,"objectGroup":"console","contextId":1}})json"));
++    ASSERT_TRUE(channel.responsesFor(1).empty());
++    RunJS(
++        "globalThis.resolvePromise({"
++        "  get x() { globalThis.pumpTasks(); return 42; }"
++        "});"
++        "globalThis.resolvePromise = null;");
++  }
++
++  EmptyMessageQueues();
++
++  {
++    v8::HandleScope inner_scope(isolate);
++    session->dispatchProtocolMessage(Utf8View(
++        R"({"id":2,"method":"Runtime.releaseObjectGroup","params":{"objectGroup":"console"}})"));
++  }
++
++  // With kExplicit microtasks, the fulfillment reaction job is queued while the
++  // weak JSPromise itself is unreachable. GC collects the promise and queues
++  // DiscardCollectedPromiseTask.
++  CollectGarbageWithoutStack();
++  EXPECT_TRUE(channel.responsesFor(1).empty());
++
++  // Running microtasks invokes thenCallback, whose returnByValue serialization
++  // runs the getter and pumps foreground tasks while thenCallback is still on
++  // the stack.
++  isolate->PerformMicrotaskCheckpoint();
++  EXPECT_TRUE(pump_ctx.called);
++  EXPECT_TRUE(pump_ctx.pumped_task);
++  ASSERT_EQ(1u, channel.responsesFor(1).size());
++  EXPECT_NE(channel.responsesFor(1)[0].find("\"x\":42"), std::string::npos)
++      << channel.responsesFor(1)[0];
++  EXPECT_EQ(channel.responsesFor(1)[0].find("Promise was collected"),
++            std::string::npos)
++      << channel.responsesFor(1)[0];
++}
++
+ }  // namespace internal
+ }  // namespace v8
+diff --git a/test/parallel/test-inspector-evaluate-collected-context.js b/test/parallel/test-inspector-evaluate-collected-context.js
+new file mode 100644
+index 000000000000..ed81a7664f7c
+--- /dev/null
++++ b/test/parallel/test-inspector-evaluate-collected-context.js
+@@ -0,0 +1,64 @@
++// Flags: --expose-gc
++'use strict';
++
++// Using the id of a context that was just garbage collected must fail with a
++// protocol error instead of crashing the process.
++
++const common = require('../common');
++common.skipIfInspectorDisabled();
++
++const assert = require('assert');
++const { Session } = require('inspector');
++const vm = require('vm');
++
++const session = new Session();
++session.connect();
++
++const ids = [];
++session.on('Runtime.executionContextCreated', ({ params }) => {
++  ids.push(params.context.id);
++});
++const destroyed = new Set();
++session.on('Runtime.executionContextDestroyed', ({ params }) => {
++  destroyed.add(params.executionContextId);
++});
++session.post('Runtime.enable', common.mustSucceed());
++ids.length = 0;
++
++function createContexts() {
++  for (let i = 0; i < 10; i++) vm.runInNewContext('1');
++}
++
++function post(method, params) {
++  let result;
++  // The callback runs synchronously.
++  session.post(method, params, (error) => { result = { error }; });
++  return result;
++}
++
++createContexts();
++assert.strictEqual(ids.length, 10);
++
++setImmediate(common.mustCall(() => {
++  // The contexts are collected here, but the inspector is only told about it
++  // in a later task.
++  global.gc();
++  assert.strictEqual(destroyed.size, 0);
++
++  let failed = 0;
++  for (const contextId of ids) {
++    for (const { error } of [
++      post('Runtime.evaluate', { expression: '1', contextId }),
++      post('Runtime.callFunctionOn', {
++        functionDeclaration: 'function() {}',
++        executionContextId: contextId,
++      }),
++      post('Runtime.globalLexicalScopeNames', { executionContextId: contextId }),
++    ]) {
++      if (!error) continue;
++      assert.match(error.message, /Cannot find context with specified id/);
++      failed++;
++    }
++  }
++  assert.notStrictEqual(failed, 0);
++}));
