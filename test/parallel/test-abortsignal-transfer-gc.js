@@ -9,7 +9,7 @@ const assert = require('assert');
 const { once } = require('events');
 const { getAbortAlgorithmCount } = require('internal/abort_controller');
 const { test } = require('node:test');
-const { transferableAbortController, transferableAbortSignal } = require('util');
+const { aborted, transferableAbortController, transferableAbortSignal } = require('util');
 const { Worker } = require('worker_threads');
 const { gcUntil, onGC } = require('../common/gc');
 
@@ -69,8 +69,48 @@ test('observed signals are still aborted after gc', async () => {
     globalThis.gc();
     await new Promise(setImmediate);
   }
+  assert.strictEqual(getAbortAlgorithmCount(controller.signal), 3);
   controller.abort('reason');
   await promise;
   assert.deepStrictEqual(reasons, ['reason', 'reason', 'reason']);
-  assert.strictEqual(getAbortAlgorithmCount(controller.signal), 0);
+});
+
+test('weakly observed signals are still aborted after gc', async () => {
+  const controller = transferableAbortController();
+  const target = new EventTarget();
+  const resource = {};
+  let promise;
+  (() => {
+    target.addEventListener('foo', common.mustNotCall(), { signal: transfer(controller.signal) });
+    promise = aborted(transfer(controller.signal), resource);
+  })();
+  for (let i = 0; i < 5; i++) {
+    globalThis.gc();
+    await new Promise(setImmediate);
+  }
+  assert.strictEqual(getAbortAlgorithmCount(controller.signal), 2);
+  controller.abort();
+  await promise;
+  target.dispatchEvent(new Event('foo'));
+  assert.ok(resource);
+});
+
+test('the original signal is not used and the received signal is observed', async () => {
+  let collected = 0;
+  const ongc = () => { collected++; };
+  const listener = common.mustNotCall();
+  await (async () => {
+    const received = transfer(transferableAbortController().signal);
+    const composite = AbortSignal.any([transfer(transferableAbortController().signal)]);
+    composite.addEventListener('abort', listener);
+    onGC(composite, { ongc });
+    // The ports are closed before the listener is added.
+    for (let i = 0; i < 10; i++) {
+      globalThis.gc();
+      await new Promise(setImmediate);
+    }
+    received.addEventListener('abort', listener);
+    onGC(received, { ongc });
+  })();
+  await gcUntil('signals collected', () => collected === 2);
 });
