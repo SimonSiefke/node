@@ -181,7 +181,7 @@ passed.
 ## Repeating tests
 
 <!-- YAML
-added: REPLACEME
+added: v27.0.0-alpha.0.5.0
 -->
 
 > Stability: 1.0 - Early development
@@ -1855,7 +1855,7 @@ added:
   - v18.9.0
   - v16.19.0
 changes:
-  - version: REPLACEME
+  - version: v27.0.0-alpha.0.5.0
     pr-url: https://github.com/nodejs/node/pull/68082
     description: Added the experimental `repeat` option.
   - version:
@@ -2066,7 +2066,7 @@ added:
   - v22.0.0
   - v20.13.0
 changes:
-  - version: REPLACEME
+  - version: v27.0.0-alpha.0.5.0
     pr-url: https://github.com/nodejs/node/pull/68082
     description: Added the experimental `repeat` option.
 -->
@@ -2123,7 +2123,7 @@ added:
   - v18.0.0
   - v16.17.0
 changes:
-  - version: REPLACEME
+  - version: v27.0.0-alpha.0.5.0
     pr-url: https://github.com/nodejs/node/pull/68082
     description: Added the experimental `repeat` option.
   - version:
@@ -3777,7 +3777,7 @@ added:
   - v18.9.0
   - v16.19.0
 changes:
-  - version: REPLACEME
+  - version: v27.0.0-alpha.0.5.0
     pr-url: https://github.com/nodejs/node/pull/68082
     description: Added the experimental `repetition` property to events of repeated test executions.
   - version:
@@ -5217,7 +5217,7 @@ added:
   - v18.0.0
   - v16.17.0
 changes:
-  - version: REPLACEME
+  - version: v27.0.0-alpha.0.5.0
     pr-url: https://github.com/nodejs/node/pull/68082
     description: Added the experimental `repeat` option.
   - version:
@@ -5487,7 +5487,7 @@ test.describe('my suite', (suite) => {
 [`--experimental-test-coverage`]: cli.md#--experimental-test-coverage
 [`--experimental-test-module-mocks`]: cli.md#--experimental-test-module-mocks
 [`--experimental-test-repeat`]: cli.md#--experimental-test-repeat
-[`--experimental-test-tag-filter`]: cli.md#--experimental-test-tag-filtertag
+[`--experimental-test-tag-filter`]: cli.md#--experimental-test-tag-filterexpr
 [`--import`]: cli.md#--importmodule
 [`--no-strip-types`]: cli.md#--no-strip-types
 [`--test-concurrency`]: cli.md#--test-concurrency
