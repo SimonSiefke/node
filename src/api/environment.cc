@@ -17,6 +17,7 @@
 #include "node_snapshot_builder.h"
 #include "node_v8_platform-inl.h"
 #include "node_wasm_web_api.h"
+#include "node_worker.h"
 #include "uv.h"
 #ifdef NODE_ENABLE_VTUNE_PROFILING
 #include "../deps/v8/third_party/vtune/v8-vtune.h"
@@ -464,6 +465,17 @@ Environment* CreateEnvironment(
                                      thread_id,
                                      thread_name);
   CHECK_NOT_NULL(env);
+
+  if (for_worker) {
+    // The worker replaces this when the Environment was created. If there is an
+    // exception before that, for example because the stack is too small, the
+    // default handler would exit the whole process.
+    env->set_process_exit_handler([](Environment* env, ExitCode exit_code) {
+      env->worker_context()->Exit(exit_code,
+                                  "ERR_WORKER_INIT_FAILED",
+                                  "Failed to create the environment");
+    });
+  }
 
   if (use_snapshot) {
     context = Context::FromSnapshot(isolate,
