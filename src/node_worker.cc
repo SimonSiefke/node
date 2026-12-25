@@ -1447,19 +1447,23 @@ void Worker::TakeHeapSnapshot(const FunctionCallbackInfo<Value>& args) {
     heap::HeapSnapshotPointer snapshot{
         worker_env->isolate()->GetHeapProfiler()->TakeHeapSnapshot(options)};
     CHECK(snapshot);
+    // The snapshot belongs to the isolate of the worker, which can be disposed
+    // before the parent thread reads the snapshot. Only pass on the JSON.
+    heap::SerializedHeapSnapshot serialized =
+        heap::SerializeHeapSnapshot(std::move(snapshot));
 
     // Here, the worker thread temporarily owns the WorkerHeapSnapshotTaker
     // object.
 
     env->SetImmediateThreadsafe(
         [taker = std::move(taker),
-         snapshot = std::move(snapshot)](Environment* env) mutable {
+         serialized = std::move(serialized)](Environment* env) mutable {
           HandleScope handle_scope(env->isolate());
           Context::Scope context_scope(env->context());
 
           AsyncHooks::DefaultTriggerAsyncIdScope trigger_id_scope(taker->get());
           BaseObjectPtr<AsyncWrap> stream =
-              heap::CreateHeapSnapshotStream(env, std::move(snapshot));
+              heap::CreateHeapSnapshotStream(env, std::move(serialized));
           Local<Value> args[] = {stream->object()};
           taker->get()->MakeCallback(
               env->ondone_string(), arraysize(args), args);

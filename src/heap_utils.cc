@@ -7,6 +7,10 @@
 #include "stream_base-inl.h"
 #include "util-inl.h"
 
+#include <optional>
+#include <string>
+#include <vector>
+
 // Copied from https://github.com/nodejs/node/blob/b07dc4d19fdbc15b4f76557dc45b3ce3a43ad0c3/src/util.cc#L36-L41.
 #ifdef _WIN32
 #include <io.h>  // _S_IREAD _S_IWRITE
@@ -285,6 +289,16 @@ class HeapSnapshotStream : public AsyncWrap,
     StreamBase::AttachToObject(GetObject());
   }
 
+  HeapSnapshotStream(Environment* env,
+                     SerializedHeapSnapshot&& snapshot,
+                     Local<Object> obj)
+      : AsyncWrap(env, obj, AsyncWrap::PROVIDER_HEAPSNAPSHOT),
+        StreamBase(env),
+        serialized_snapshot_(std::move(snapshot)) {
+    MakeWeak();
+    StreamBase::AttachToObject(GetObject());
+  }
+
   ~HeapSnapshotStream() override {}
 
   int GetChunkSize() override {
@@ -294,6 +308,7 @@ class HeapSnapshotStream : public AsyncWrap,
   void EndOfStream() override {
     EmitRead(UV_EOF);
     snapshot_.reset();
+    serialized_snapshot_.reset();
   }
 
   WriteResult WriteAsciiChunk(char* data, int size) override {
@@ -312,6 +327,17 @@ class HeapSnapshotStream : public AsyncWrap,
   }
 
   int ReadStart() override {
+    if (serialized_snapshot_.has_value()) {
+      SerializedHeapSnapshot chunks = std::move(*serialized_snapshot_);
+      serialized_snapshot_->clear();
+      for (std::string& chunk : chunks) {
+        WriteAsciiChunk(chunk.data(), static_cast<int>(chunk.size()));
+        // Release the memory early, the chunk was copied.
+        chunk = std::string();
+      }
+      EndOfStream();
+      return 0;
+    }
     CHECK_NE(snapshot_, nullptr);
     snapshot_->Serialize(this, HeapSnapshot::kJSON);
     return 0;
@@ -332,14 +358,23 @@ class HeapSnapshotStream : public AsyncWrap,
     UNREACHABLE();
   }
 
-  bool IsAlive() override { return snapshot_ != nullptr; }
-  bool IsClosing() override { return snapshot_ == nullptr; }
+  bool IsAlive() override {
+    return snapshot_ != nullptr || serialized_snapshot_.has_value();
+  }
+  bool IsClosing() override { return !IsAlive(); }
   AsyncWrap* GetAsyncWrap() override { return this; }
 
   void MemoryInfo(MemoryTracker* tracker) const override {
     if (snapshot_ != nullptr) {
       tracker->TrackFieldWithSize(
           "snapshot", sizeof(*snapshot_), "HeapSnapshot");
+    }
+    if (serialized_snapshot_.has_value()) {
+      size_t size = 0;
+      for (const std::string& chunk : *serialized_snapshot_)
+        size += chunk.capacity();
+      tracker->TrackFieldWithSize(
+          "serialized_snapshot", size, "SerializedHeapSnapshot");
     }
   }
 
@@ -348,6 +383,22 @@ class HeapSnapshotStream : public AsyncWrap,
 
  private:
   HeapSnapshotPointer snapshot_;
+  std::optional<SerializedHeapSnapshot> serialized_snapshot_;
+};
+
+class SerializedHeapSnapshotOutputStream : public v8::OutputStream {
+ public:
+  int GetChunkSize() override { return 65536; }
+  void EndOfStream() override {}
+  WriteResult WriteAsciiChunk(char* data, int size) override {
+    chunks_.emplace_back(data, size);
+    return kContinue;
+  }
+
+  SerializedHeapSnapshot Release() { return std::move(chunks_); }
+
+ private:
+  SerializedHeapSnapshot chunks_;
 };
 
 inline void TakeSnapshot(Environment* env,
@@ -399,8 +450,16 @@ void DeleteHeapSnapshot(const HeapSnapshot* snapshot) {
   const_cast<HeapSnapshot*>(snapshot)->Delete();
 }
 
-BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
-    Environment* env, HeapSnapshotPointer&& snapshot) {
+SerializedHeapSnapshot SerializeHeapSnapshot(HeapSnapshotPointer&& snapshot) {
+  HeapSnapshotPointer owned = std::move(snapshot);
+  SerializedHeapSnapshotOutputStream stream;
+  owned->Serialize(&stream, HeapSnapshot::kJSON);
+  return stream.Release();
+}
+
+template <typename Snapshot>
+static BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStreamImpl(
+    Environment* env, Snapshot&& snapshot) {
   HandleScope scope(env->isolate());
 
   if (env->streambaseoutputstream_constructor_template().IsEmpty()) {
@@ -422,6 +481,16 @@ BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
     return {};
   }
   return MakeBaseObject<HeapSnapshotStream>(env, std::move(snapshot), obj);
+}
+
+BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
+    Environment* env, HeapSnapshotPointer&& snapshot) {
+  return CreateHeapSnapshotStreamImpl(env, std::move(snapshot));
+}
+
+BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
+    Environment* env, SerializedHeapSnapshot&& snapshot) {
+  return CreateHeapSnapshotStreamImpl(env, std::move(snapshot));
 }
 
 HeapProfiler::HeapSnapshotOptions GetHeapSnapshotOptions(
