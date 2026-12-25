@@ -24,16 +24,25 @@ async function openAndFail(options) {
 (async () => {
   const file = await openAndFail();
   assert.notStrictEqual(file.fd, -1);
-  const result = await Promise.race([
-    file.close(),
-    setTimeout(common.platformTimeout(10_000), 'timeout', { ref: false }),
-  ]);
-  assert.strictEqual(result, undefined);
+  await file.close();
   assert.strictEqual(file.fd, -1);
 })().then(common.mustCall());
 
 (async () => {
   const file = await openAndFail({ autoClose: true });
+  assert.strictEqual(file.fd, -1);
+  await file.close();
+})().then(common.mustCall());
+
+// The stream also fails if the file ends in the middle of an element.
+(async () => {
+  const file = await open(__filename);
+  const sizes = [1, 0];
+  file.read = common.mustCall(async () => ({ bytesRead: sizes.shift() }), 2);
+  const reader = file.readableWebStream().getReader({ mode: 'byob' });
+  await assert.rejects(reader.read(new Uint16Array(1)), {
+    code: 'ERR_INVALID_STATE',
+  });
   await file.close();
   assert.strictEqual(file.fd, -1);
 })().then(common.mustCall());
