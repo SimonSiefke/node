@@ -1,0 +1,62 @@
+diff --git a/lib/string_decoder.js b/lib/string_decoder.js
+index 07c89e88fce8..0b4fe4000f7f 100644
+--- a/lib/string_decoder.js
++++ b/lib/string_decoder.js
+@@ -25,7 +25,7 @@ const {
+   ArrayBufferIsView,
+   ObjectDefineProperties,
+   Symbol,
+-  TypedArrayPrototypeSubarray,
++  TypedArrayPrototypeSlice,
+ } = primordials;
+ 
+ const { Buffer } = require('buffer');
+@@ -119,9 +119,11 @@ ObjectDefineProperties(StringDecoder.prototype, {
+     configurable: true,
+     enumerable: true,
+     get() {
+-      return TypedArrayPrototypeSubarray(this[kNativeDecoder],
+-                                         kIncompleteCharactersStart,
+-                                         kIncompleteCharactersEnd);
++      // Return a copy, so that the state of the decoder can't be modified or
++      // detached.
++      return TypedArrayPrototypeSlice(this[kNativeDecoder],
++                                      kIncompleteCharactersStart,
++                                      kIncompleteCharactersEnd);
+     },
+   },
+   lastNeed: {
+diff --git a/test/parallel/test-string-decoder-last-char-transfer.js b/test/parallel/test-string-decoder-last-char-transfer.js
+new file mode 100644
+index 000000000000..ebffae750276
+--- /dev/null
++++ b/test/parallel/test-string-decoder-last-char-transfer.js
+@@ -0,0 +1,28 @@
++'use strict';
++
++// lastChar must not give access to the internal state of the decoder.
++// Transferring its buffer used to abort the process on the next call.
++
++require('../common');
++const assert = require('assert');
++const { StringDecoder } = require('string_decoder');
++
++const euro = Buffer.from('€');
++
++{
++  const decoder = new StringDecoder('utf8');
++  assert.strictEqual(decoder.write(euro.subarray(0, 2)), '');
++  const { lastChar } = decoder;
++  assert.deepStrictEqual(lastChar, Buffer.from([0xe2, 0x82, 0, 0]));
++  structuredClone(lastChar.buffer, { transfer: [lastChar.buffer] });
++  assert.strictEqual(decoder.write(euro.subarray(2)), '€');
++  assert.strictEqual(decoder.end(), '');
++}
++
++{
++  const decoder = new StringDecoder('utf8');
++  decoder.write(euro.subarray(0, 2));
++  new Uint8Array(decoder.lastChar.buffer).fill(255);
++  assert.strictEqual(decoder.lastNeed, 1);
++  assert.strictEqual(decoder.write(euro.subarray(2)), '€');
++}

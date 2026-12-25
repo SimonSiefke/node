@@ -85,10 +85,10 @@ index 7bc03f24bbb5..08be556ef0e4 100644
    if (it != m_activeBindings.end() && it->second.count(contextId)) {
 diff --git a/test/parallel/test-inspector-collected-context.js b/test/parallel/test-inspector-collected-context.js
 new file mode 100644
-index 000000000000..c393e78b3e45
+index 000000000000..570ba62f8f1c
 --- /dev/null
 +++ b/test/parallel/test-inspector-collected-context.js
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,79 @@
 +// Flags: --expose-gc
 +'use strict';
 +
@@ -151,6 +151,7 @@ index 000000000000..c393e78b3e45
 +
 +  // Uses all contexts.
 +  session.post('Runtime.addBinding', { name: 'b' }, common.mustSucceed());
++  delete globalThis.b;
 +
 +  // Reports the console messages of all contexts.
 +  const other = new Session();

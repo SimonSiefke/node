@@ -8,8 +8,8 @@ on:
     branches: [ci/crash-builds-1]
 
 env:
-  FIXES: buffer-resize deserializer inspector-collected-context inspector-disconnect inspector-nested-object inspector-permission-drop inspector-snapshot-progress lazy-domexception spawn-stdio synthetic-module tls-busy-write vm-compile-function worker-bootstrap worker-crypto-job worker-heap-snapshot
-  NEW: worker-bootstrap inspector-permission-drop
+  FIXES: buffer-resize deserializer http-max-header-size inspector-collected-context inspector-disconnect inspector-nested-object inspector-permission-drop inspector-snapshot-progress lazy-domexception spawn-stdio string-decoder-last-char synthetic-module tls-busy-write vm-compile-function worker-bootstrap worker-crypto-job worker-heap-snapshot
+  NEW: http-max-header-size string-decoder-last-char
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'
   CC: sccache clang-19
@@ -66,7 +66,7 @@ jobs:
           cd "$RUNNER_TEMP/binaries" && sha256sum node-* *.patch | tee SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: crash-fix-binaries-6
+          name: crash-fix-binaries-7
           path: ${{ runner.temp }}/binaries
 
   asan:
@@ -98,7 +98,7 @@ jobs:
           ASAN_OPTIONS=detect_leaks=0 ninja -C out/Release node
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: node-asan-fixed-6
+          name: node-asan-fixed-7
           path: out/Release/node
 
   test:
@@ -109,8 +109,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { binary: worker-bootstrap, tests: "parallel/test-worker* sequential/test-worker*" }
-          - { binary: inspector-permission-drop, tests: "parallel/test-inspector* sequential/test-inspector* parallel/test-permission*" }
+          - { binary: http-max-header-size, tests: "parallel/test-http* sequential/test-http*" }
+          - { binary: string-decoder-last-char, tests: "parallel/test-string* parallel/test-stream* parallel/test-readline*" }
           - { binary: all, tests: "parallel", run: "--run=0,4" }
           - { binary: all, tests: "parallel", run: "--run=1,4" }
           - { binary: all, tests: "parallel", run: "--run=2,4" }
@@ -127,7 +127,7 @@ jobs:
           allow-prereleases: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: crash-fix-binaries-6
+          name: crash-fix-binaries-7
           path: ${{ runner.temp }}/binaries
       - name: Prepare
         env:

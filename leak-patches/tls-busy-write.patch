@@ -35,10 +35,10 @@ index 466fa8784082..0061ae977ed4 100644
    // Write encrypted data to underlying stream and call Done().
 diff --git a/test/parallel/test-tls-write-after-wrap.js b/test/parallel/test-tls-write-after-wrap.js
 new file mode 100644
-index 000000000000..28a321474dcc
+index 000000000000..4aced27d2a9a
 --- /dev/null
 +++ b/test/parallel/test-tls-write-after-wrap.js
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,35 @@
 +'use strict';
 +
 +const common = require('../common');
@@ -54,10 +54,11 @@ index 000000000000..28a321474dcc
 +const server = tls.createServer({
 +  key: fixtures.readKey('agent1-key.pem'),
 +  cert: fixtures.readKey('agent1-cert.pem'),
-+}, common.mustCall((socket) => {
++}, (socket) => {
++  // Only emitted if the handshake finishes before the connection is closed.
 +  socket.on('error', () => {});
 +  socket.resume();
-+}));
++});
 +
 +server.listen(0, common.mustCall(() => {
 +  const outer = tls.connect({

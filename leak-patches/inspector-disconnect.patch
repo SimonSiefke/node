@@ -65,10 +65,10 @@ index 87fc44b4c448..e2404c6954c2 100644
  static bool InspectorEnabled(Environment* env) {
 diff --git a/test/parallel/test-inspector-disconnect-in-callback.js b/test/parallel/test-inspector-disconnect-in-callback.js
 new file mode 100644
-index 000000000000..f0d8314bc004
+index 000000000000..b74c15920cbe
 --- /dev/null
 +++ b/test/parallel/test-inspector-disconnect-in-callback.js
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,93 @@
 +'use strict';
 +
 +const common = require('../common');
@@ -125,7 +125,9 @@ index 000000000000..f0d8314bc004
 +});
 +
 +test('HeapProfiler.addHeapSnapshotChunk', (session) => {
-+  session.post('HeapProfiler.takeHeapSnapshot');
++  session.post('HeapProfiler.startTrackingHeapObjects');
++  // Unlike takeHeapSnapshot, this creates the snapshot synchronously.
++  session.post('HeapProfiler.stopTrackingHeapObjects');
 +});
 +
 +// In the callback of a command
@@ -143,6 +145,7 @@ index 000000000000..f0d8314bc004
 +  const session = new Session();
 +  session.connect();
 +  globalThis.disconnect = common.mustCall(() => session.disconnect());
++  common.allowGlobals(globalThis.disconnect);
 +  session.post('Runtime.evaluate', { expression: 'disconnect()' },
 +               common.expectsError({ code: 'ERR_INSPECTOR_CLOSED' }));
 +}

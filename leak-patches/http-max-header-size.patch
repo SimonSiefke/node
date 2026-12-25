@@ -1,0 +1,63 @@
+diff --git a/lib/internal/http/client.js b/lib/internal/http/client.js
+index a9c6d1a48d0f..511b1b446bab 100644
+--- a/lib/internal/http/client.js
++++ b/lib/internal/http/client.js
+@@ -1197,7 +1197,8 @@ function tickOnSocket(req, socket) {
+   }
+   parser.initialize(HTTPParser.RESPONSE,
+                     new HTTPClientAsyncResource('HTTPINCOMINGMESSAGE', req),
+-                    req.maxHeaderSize || 0,
++                    // The property can be replaced after the option was validated.
++                    typeof req.maxHeaderSize === 'number' ? req.maxHeaderSize : 0,
+                     lenientFlags,
+                     undefined,
+                     parser.maxHeaderPairs);
+diff --git a/lib/internal/http/server.js b/lib/internal/http/server.js
+index c8faac7cb08d..93e3d6736f2e 100644
+--- a/lib/internal/http/server.js
++++ b/lib/internal/http/server.js
+@@ -951,7 +951,8 @@ function connectionListenerInternal(server, socket) {
+   parser.initialize(
+     HTTPParser.REQUEST,
+     new HTTPServerAsyncResource('HTTPINCOMINGMESSAGE', socket),
+-    server.maxHeaderSize || 0,
++    // The property can be replaced after the option was validated.
++    typeof server.maxHeaderSize === 'number' ? server.maxHeaderSize : 0,
+     lenientFlags,
+     server[kConnections],
+     parser.maxHeaderPairs,
+diff --git a/test/parallel/test-http-max-header-size-property.js b/test/parallel/test-http-max-header-size-property.js
+new file mode 100644
+index 000000000000..47272d961f3f
+--- /dev/null
++++ b/test/parallel/test-http-max-header-size-property.js
+@@ -0,0 +1,29 @@
++'use strict';
++
++// The maxHeaderSize property of a server or a request can be replaced with a
++// value that isn't a number. It must be ignored and not abort the process.
++
++const common = require('../common');
++const assert = require('assert');
++const http = require('http');
++
++const values = ['1000', {}, true, 1n, Symbol('size'), null];
++
++async function test(maxHeaderSize) {
++  const server = http.createServer(common.mustCall((req, res) => res.end('ok')));
++  server.maxHeaderSize = maxHeaderSize;
++  await new Promise((resolve) => server.listen(0, resolve));
++
++  const req = http.get({ port: server.address().port, agent: false });
++  req.maxHeaderSize = maxHeaderSize;
++  const res = await new Promise((resolve, reject) => {
++    req.on('response', resolve);
++    req.on('error', reject);
++  });
++  assert.strictEqual(res.statusCode, 200);
++  res.resume();
++  await new Promise((resolve) => res.on('end', resolve));
++  server.close();
++}
++
++Promise.all(values.map(test)).then(common.mustCall());

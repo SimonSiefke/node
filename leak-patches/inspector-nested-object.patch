@@ -125,10 +125,10 @@ index 000000000000..3b9eff2e8780
 +})();
 diff --git a/test/parallel/test-inspector-evaluate-nested-object.js b/test/parallel/test-inspector-evaluate-nested-object.js
 new file mode 100644
-index 000000000000..0652140094d2
+index 000000000000..15259300d784
 --- /dev/null
 +++ b/test/parallel/test-inspector-evaluate-nested-object.js
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,46 @@
 +'use strict';
 +
 +// Evaluating to a deeply nested object must fail with a protocol error instead
@@ -150,6 +150,7 @@ index 000000000000..0652140094d2
 +const session = new Session();
 +session.connect();
 +globalThis.nest = nest;
++common.allowGlobals(nest);
 +
 +const deep = { serializationOptions: { serialization: 'deep' } };
 +
