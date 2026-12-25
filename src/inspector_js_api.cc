@@ -101,6 +101,8 @@ class JSBindingsConnection : public BaseObject {
   }
 
   void SendMessageToFrontend(const v8_inspector::StringView& message) {
+    // The session was disconnected but is not destroyed yet.
+    if (destroying_session_) return;
     if (in_gc_ || delivering_ || !pending_messages_.empty()) {
       pending_messages_.emplace_back(
           message.is8Bit()
@@ -117,7 +119,9 @@ class JSBindingsConnection : public BaseObject {
     Local<Value> argument;
     if (!ToV8Value(env()->context(), message, isolate).ToLocal(&argument))
       return;
+    session_use_count_++;
     OnMessage(argument);
+    session_use_count_--;
   }
 
   void OnMessage(Local<Value> value) {
@@ -193,6 +197,17 @@ class JSBindingsConnection : public BaseObject {
   // See https://github.com/nodejs/node/pull/46942
   void Disconnect() {
     BaseObjectPtr<JSBindingsConnection> strong_ref{this};
+    if (session_ && session_use_count_ > 0) {
+      // Called by JavaScript that was called by the inspector, for example in
+      // the handler of a notification. The inspector continues to use the
+      // session when that JavaScript returns, so destroy it later.
+      destroying_session_ = true;
+      env()->SetImmediate(
+          [session = std::move(session_)](Environment* env) mutable {
+            session.reset();
+          },
+          CallbackFlags::kUnrefed);
+    }
     session_.reset();
     Detach();
   }
@@ -209,8 +224,12 @@ class JSBindingsConnection : public BaseObject {
     CHECK(info[0]->IsString());
 
     if (session->session_) {
-      session->session_->Dispatch(
+      BaseObjectPtr<JSBindingsConnection> strong_ref{session};
+      InspectorSession* inspector_session = session->session_.get();
+      session->session_use_count_++;
+      inspector_session->Dispatch(
           ToInspectorString(info.GetIsolate(), info[0])->string());
+      session->session_use_count_--;
     }
   }
 
@@ -234,6 +253,9 @@ class JSBindingsConnection : public BaseObject {
   bool in_gc_ = false;
   bool delivering_ = false;
   bool flush_scheduled_ = false;
+  // Number of calls on the stack that need the session to stay alive.
+  int session_use_count_ = 0;
+  bool destroying_session_ = false;
 };
 
 static bool InspectorEnabled(Environment* env) {
