@@ -659,7 +659,7 @@ changes:
 
 * `options` {Object}
   * `autoClose` {boolean} When true, causes the {FileHandle} to be closed when the
-    stream is closed. **Default:** `false`
+    stream is closed or fails. **Default:** `false`
 * Returns: {ReadableStream}
 
 Returns a byte-oriented `ReadableStream` that may be used to read the file's
