@@ -34,11 +34,10 @@ setTimeout(common.mustCall(() => {
                data += event.params.chunk;
              }));
 
-  // TODO(addaleax): Using `{ reportProgress: true }` crashes the process
-  // because the progress indication event would mean calling into JS while
-  // a heap snapshot is being taken, which is forbidden.
-  // What can we do about that?
-  session.post('HeapProfiler.stopTrackingHeapObjects');
+  session.on('HeapProfiler.reportHeapSnapshotProgress',
+             common.mustCallAtLeast());
+  session.post('HeapProfiler.stopTrackingHeapObjects',
+               { reportProgress: true });
 
   assert(data.includes('PassThrough'), data);
 
