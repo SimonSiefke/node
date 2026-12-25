@@ -569,19 +569,22 @@ void StringSlice(const FunctionCallbackInfo<Value>& args) {
   Isolate* isolate = env->isolate();
 
   THROW_AND_RETURN_UNLESS_BUFFER(env, args[0]);
-  ArrayBufferViewContents<char> buffer(args[0]);
-
-  auto buffer_length = buffer.length();
-  const char* data_ptr = buffer.data();
-
   Local<ArrayBufferView> view = args[0].As<ArrayBufferView>();
 
-  if (buffer_length == 0) return args.GetReturnValue().SetEmptyString();
+  if (view->ByteLength() == 0) return args.GetReturnValue().SetEmptyString();
 
+  // Converting the arguments can run user code that resizes or detaches the
+  // buffer, so its data and length must only be read afterwards.
   size_t start = 0;
   size_t end = 0;
   THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[1], 0, &start));
-  THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[2], buffer_length, &end));
+  THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[2], 0, &end));
+
+  ArrayBufferViewContents<char> buffer(view);
+  const size_t buffer_length = buffer.length();
+  const char* data_ptr = buffer.data();
+  if (args[2]->IsUndefined()) end = buffer_length;
+
   if (end <= start) return args.GetReturnValue().SetEmptyString();
   THROW_AND_RETURN_IF_OOB(Just(end <= buffer_length));
   size_t length = end - start;
@@ -682,12 +685,21 @@ void Fill(const FunctionCallbackInfo<Value>& args) {
   Local<Context> ctx = env->context();
 
   THROW_AND_RETURN_UNLESS_BUFFER(env, args[0]);
-  SPREAD_BUFFER_ARG(args[0], ts_obj);
 
+  // Converting the arguments can run user code that resizes or detaches the
+  // buffer, so its data and length must only be read afterwards.
   size_t start = 0;
   THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[2], 0, &start));
   size_t end;
   THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[3], 0, &end));
+
+  // Coerce everything that's not a buffer or a string.
+  const bool fill_with_number =
+      !Buffer::HasInstance(args[1]) && !args[1]->IsString();
+  uint32_t val = 0;
+  if (fill_with_number && !args[1]->Uint32Value(ctx).To(&val)) return;
+
+  SPREAD_BUFFER_ARG(args[0], ts_obj);
 
   size_t fill_length = end - start;
   Local<String> str_obj;
@@ -707,10 +719,7 @@ void Fill(const FunctionCallbackInfo<Value>& args) {
     goto start_fill;
   }
 
-  // Then coerce everything that's not a string.
-  if (!args[1]->IsString()) {
-    uint32_t val;
-    if (!args[1]->Uint32Value(ctx).To(&val)) return;
+  if (fill_with_number) {
     int value = val & 255;
     memset(ts_obj_data + start, value, fill_length);
     return;
@@ -783,8 +792,6 @@ void StringWrite(const FunctionCallbackInfo<Value>& args) {
   Environment* env = Environment::GetCurrent(args);
 
   THROW_AND_RETURN_UNLESS_BUFFER(env, args[0]);
-  SPREAD_BUFFER_ARG(args[0], ts_obj);
-
   THROW_AND_RETURN_IF_NOT_STRING(env, args[1], "argument");
 
   Local<String> str;
@@ -795,14 +802,17 @@ void StringWrite(const FunctionCallbackInfo<Value>& args) {
   size_t offset = 0;
   size_t max_length = 0;
 
+  // Converting the arguments can run user code that resizes or detaches the
+  // buffer, so its data and length must only be read afterwards.
   THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[2], 0, &offset));
+  THROW_AND_RETURN_IF_OOB(ParseArrayIndex(
+      env, args[3], std::numeric_limits<size_t>::max(), &max_length));
+
+  SPREAD_BUFFER_ARG(args[0], ts_obj);
   if (offset > ts_obj_length) {
     return node::THROW_ERR_BUFFER_OUT_OF_BOUNDS(
         env, "\"offset\" is outside of buffer bounds");
   }
-
-  THROW_AND_RETURN_IF_OOB(
-      ParseArrayIndex(env, args[3], ts_obj_length - offset, &max_length));
 
   max_length = std::min(ts_obj_length - offset, max_length);
 
@@ -2104,8 +2114,6 @@ void SlowWriteString(const FunctionCallbackInfo<Value>& args) {
   Environment* env = Environment::GetCurrent(args);
 
   THROW_AND_RETURN_UNLESS_BUFFER(env, args[0]);
-  SPREAD_BUFFER_ARG(args[0], ts_obj);
-
   THROW_AND_RETURN_IF_NOT_STRING(env, args[1], "argument");
 
   Local<String> str;
@@ -2116,14 +2124,17 @@ void SlowWriteString(const FunctionCallbackInfo<Value>& args) {
   size_t offset = 0;
   size_t max_length = 0;
 
+  // Converting the arguments can run user code that resizes or detaches the
+  // buffer, so its data and length must only be read afterwards.
   THROW_AND_RETURN_IF_OOB(ParseArrayIndex(env, args[2], 0, &offset));
+  THROW_AND_RETURN_IF_OOB(ParseArrayIndex(
+      env, args[3], std::numeric_limits<size_t>::max(), &max_length));
+
+  SPREAD_BUFFER_ARG(args[0], ts_obj);
   if (offset > ts_obj_length) {
     return node::THROW_ERR_BUFFER_OUT_OF_BOUNDS(
         env, "\"offset\" is outside of buffer bounds");
   }
-
-  THROW_AND_RETURN_IF_OOB(
-      ParseArrayIndex(env, args[3], ts_obj_length - offset, &max_length));
 
   max_length = std::min(ts_obj_length - offset, max_length);
 
