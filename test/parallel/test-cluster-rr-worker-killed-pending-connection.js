@@ -4,75 +4,80 @@
 // worker was killed, should be sent to another worker or closed.
 
 const common = require('../common');
-
-if (common.isWindows)
-  common.skip('the worker is stopped with SIGSTOP');
-
 const assert = require('assert');
 const cluster = require('cluster');
-const net = require('net');
 const { once } = require('events');
+const net = require('net');
 
 cluster.schedulingPolicy = cluster.SCHED_RR;
 
 if (cluster.isWorker) {
-  net.createServer((socket) => socket.end('ok')).listen(+process.env.TEST_PORT, '127.0.0.1');
+  // The workers share the port.
+  net.createServer((socket) => socket.end('ok')).listen(0, '127.0.0.1');
+  process.on('message', () => {
+    // Block the event loop, but send messages to the primary.
+    while (true) {
+      process.send('busy');
+      common.sleepSync(2);
+    }
+  });
   return;
 }
 
-const getHandles = () => process.getActiveResourcesInfo().filter((name) => name === 'TCPSocketWrap').length;
+const countSockets = () => process.getActiveResourcesInfo().filter((name) => name === 'TCPSocketWrap').length;
 
-async function fork(port) {
-  const worker = cluster.fork({ TEST_PORT: port });
-  const [{ port: actualPort }] = await once(worker, 'listening');
-  return { worker, port: actualPort };
+async function fork() {
+  const worker = cluster.fork();
+  const [{ port }] = await once(worker, 'listening');
+  return { worker, port };
 }
 
-async function kill(worker) {
+// Returns a client whose connection was sent to `worker`, but not accepted by it.
+async function connect(worker, port) {
+  worker.send('block');
+  const client = net.connect(port, '127.0.0.1');
+  await once(client, 'connect');
+  while (countSockets() < 2) await new Promise(setImmediate);
+  return client;
+}
+
+async function kill(worker, exitFirst) {
   const exited = once(worker, 'exit');
+  // When there are unread messages, the exit is reported before the end of the channel.
+  if (exitFirst) common.sleepSync(20);
   worker.process.kill('SIGKILL');
+  if (exitFirst) common.sleepSync(100);
   await exited;
 }
 
-(async () => {
-  // Use a fixed port, so that both workers share it.
-  const server = net.createServer().listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const { port } = server.address();
-  server.close();
-  await once(server, 'close');
-
+async function test(exitFirst) {
   {
     // The only worker is killed.
-    const { worker } = await fork(port);
-    worker.process.kill('SIGSTOP');
-    const client = net.connect(port, '127.0.0.1');
-    client.on('error', () => {});
+    const { worker, port } = await fork();
+    const client = await connect(worker, port);
     client.resume();
     const closed = once(client, 'close');
-    await once(client, 'connect');
-    // Wait until the primary has accepted the connection.
-    while (getHandles() < 2) await new Promise(setImmediate);
-    await kill(worker);
+    await kill(worker, exitFirst);
     await closed;
-    assert.strictEqual(getHandles(), 0);
   }
 
   {
     // Another worker is still running.
-    const { worker } = await fork(port);
-    worker.process.kill('SIGSTOP');
-    const client = net.connect(port, '127.0.0.1');
-    client.setEncoding('utf8');
-    const response = once(client, 'data');
-    await once(client, 'connect');
-    while (getHandles() < 2) await new Promise(setImmediate);
-    const { worker: otherWorker } = await fork(port);
-    await kill(worker);
+    const { worker, port } = await fork();
+    const client = await connect(worker, port);
+    const response = client.setEncoding('utf8').toArray();
+    const { worker: otherWorker } = await fork();
+    await kill(worker, exitFirst);
     assert.deepStrictEqual(await response, ['ok']);
-    await once(client, 'close');
     otherWorker.disconnect();
     await once(otherWorker, 'exit');
-    assert.strictEqual(getHandles(), 0);
   }
+
+  assert.deepStrictEqual(Object.keys(cluster.workers), []);
+  assert.strictEqual(countSockets(), 0);
+}
+
+(async () => {
+  await test(false);
+  await test(true);
 })().then(common.mustCall());
