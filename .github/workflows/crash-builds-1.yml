@@ -8,8 +8,8 @@ on:
     branches: [ci/crash-builds-1]
 
 env:
-  FIXES: buffer-resize deserializer inspector-collected-context inspector-disconnect inspector-nested-object inspector-snapshot-progress lazy-domexception spawn-stdio synthetic-module tls-busy-write vm-compile-function worker-crypto-job worker-heap-snapshot
-  NEW: synthetic-module inspector-nested-object inspector-collected-context inspector-snapshot-progress
+  FIXES: buffer-resize deserializer inspector-collected-context inspector-disconnect inspector-nested-object inspector-permission-drop inspector-snapshot-progress lazy-domexception spawn-stdio synthetic-module tls-busy-write vm-compile-function worker-crypto-job worker-heap-snapshot
+  NEW: inspector-permission-drop
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'
   CC: sccache clang-19
@@ -66,7 +66,7 @@ jobs:
           cd "$RUNNER_TEMP/binaries" && sha256sum node-* *.patch | tee SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: crash-fix-binaries-4
+          name: crash-fix-binaries-5
           path: ${{ runner.temp }}/binaries
 
   asan:
@@ -95,10 +95,10 @@ jobs:
           sudo apt-get install -y "libclang-rt-$CLANG_VERSION-dev"
           git apply leak-patches/all.patch
           ./configure --ninja --v8-enable-temporal-support --enable-asan
-          ninja -C out/Release node
+          ASAN_OPTIONS=detect_leaks=0 ninja -C out/Release node
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: node-asan-fixed-4
+          name: node-asan-fixed-5
           path: out/Release/node
 
   test:
@@ -109,10 +109,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { binary: synthetic-module, tests: "parallel/test-vm*" }
-          - { binary: inspector-nested-object, tests: "parallel/test-inspector* sequential/test-inspector*" }
-          - { binary: inspector-collected-context, tests: "parallel/test-inspector* sequential/test-inspector* parallel/test-debugger* sequential/test-debugger*" }
-          - { binary: inspector-snapshot-progress, tests: "parallel/test-inspector* sequential/test-inspector* parallel/test-heap* parallel/test-debugger*" }
+          - { binary: inspector-permission-drop, tests: "parallel/test-inspector* sequential/test-inspector* parallel/test-permission*" }
           - { binary: all, tests: "parallel", run: "--run=0,4" }
           - { binary: all, tests: "parallel", run: "--run=1,4" }
           - { binary: all, tests: "parallel", run: "--run=2,4" }
@@ -129,7 +126,7 @@ jobs:
           allow-prereleases: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: crash-fix-binaries-4
+          name: crash-fix-binaries-5
           path: ${{ runner.temp }}/binaries
       - name: Prepare
         env:

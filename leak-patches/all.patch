@@ -546,6 +546,50 @@ index fa9a9463d7e6..f7ccdb231c9a 100644
  HeapProfiler::HeapSnapshotOptions GetHeapSnapshotOptions(
      Local<Value> options_value) {
    CHECK(options_value->IsUint8Array());
+diff --git a/src/inspector/main_thread_interface.cc b/src/inspector/main_thread_interface.cc
+index d4822598e17b..ec0ed6c0aca6 100644
+--- a/src/inspector/main_thread_interface.cc
++++ b/src/inspector/main_thread_interface.cc
+@@ -141,12 +141,20 @@ class MainThreadSessionState {
+ 
+   void Connect(std::unique_ptr<InspectorSessionDelegate> delegate) {
+     Agent* agent = thread_->inspector_agent();
+-    if (agent != nullptr)
+-      session_ = agent->Connect(std::move(delegate), prevent_shutdown_);
++    if (agent == nullptr) return;
++    // A debugger can connect after the permission was dropped. There is no
++    // JavaScript on the stack that could handle an exception.
++    Environment* env = agent->env();
++    if (!env->permission()->is_granted_quiet(
++            env, permission::PermissionScope::kInspector, "Connect") &&
++        !env->permission()->warning_only()) {
++      return;
++    }
++    session_ = agent->Connect(std::move(delegate), prevent_shutdown_);
+   }
+ 
+   void Dispatch(std::unique_ptr<StringBuffer> message) {
+-    session_->Dispatch(message->string());
++    if (session_) session_->Dispatch(message->string());
+   }
+ 
+  private:
+diff --git a/src/inspector_agent.cc b/src/inspector_agent.cc
+index 33721278b39a..b370fd119f88 100644
+--- a/src/inspector_agent.cc
++++ b/src/inspector_agent.cc
+@@ -1132,9 +1132,8 @@ void Agent::ToggleNetworkTracking(Isolate* isolate, Local<Function> fn) {
+ }
+ 
+ void Agent::WaitForDisconnect() {
+-  THROW_IF_INSUFFICIENT_PERMISSIONS(parent_env_,
+-                                    permission::PermissionScope::kInspector,
+-                                    "WaitForDisconnect");
++  // This is part of the shutdown of the inspector, so it is also needed when
++  // the permission to use the inspector was dropped.
+   if (!parent_env_->should_create_inspector() && !client_) {
+     ThrowUninitializedInspectorError(parent_env_);
+     return;
 diff --git a/src/inspector_js_api.cc b/src/inspector_js_api.cc
 index 87fc44b4c448..074a3ed8c411 100644
 --- a/src/inspector_js_api.cc
@@ -1337,6 +1381,74 @@ index 000000000000..e526067c6692
 +    setImmediate(() => session.disconnect());
 +  }));
 +}
+diff --git a/test/parallel/test-permission-inspector-drop.js b/test/parallel/test-permission-inspector-drop.js
+new file mode 100644
+index 000000000000..32ec9d148e4e
+--- /dev/null
++++ b/test/parallel/test-permission-inspector-drop.js
+@@ -0,0 +1,62 @@
++'use strict';
++
++// Dropping the inspector permission must not abort the process when a debugger
++// connects afterwards or when the process exits.
++
++const common = require('../common');
++common.skipIfInspectorDisabled();
++
++const assert = require('assert');
++const { spawn } = require('child_process');
++const { once } = require('events');
++
++async function test(code, connect) {
++  const child = spawn(process.execPath, [
++    '--inspect=127.0.0.1:0',
++    '--permission',
++    '--allow-inspector',
++    '-e',
++    `${code}
++     process.permission.drop('inspector');
++     process.stdin.on('data', () => { process.exitCode = 5; });`,
++  ]);
++  const exit = once(child, 'exit');
++
++  let stderr = '';
++  child.stderr.setEncoding('utf8');
++  const url = await new Promise((resolve) => {
++    child.stderr.on('data', (chunk) => {
++      stderr += chunk;
++      const match = stderr.match(/ws:\/\/\S+/);
++      if (match) resolve(match[0]);
++    });
++  });
++
++  let socket;
++  if (connect) {
++    socket = new WebSocket(url);
++    socket.addEventListener('message', common.mustNotCall());
++    await once(socket, 'open');
++    socket.send(JSON.stringify({ id: 1, method: 'Runtime.enable' }));
++    // Wait until the process had the chance to handle the message.
++    await new Promise((resolve) => {
++      setTimeout(resolve, common.platformTimeout(200));
++    });
++  }
++  child.stdin.end('exit');
++
++  const [status, signal] = await exit;
++  assert.strictEqual(signal, null, stderr);
++  assert.strictEqual(status, 5, stderr);
++  socket?.close();
++}
++
++(async () => {
++  await test('', false);
++  await test('', true);
++  await test(`
++    const { Session } = require('inspector');
++    const session = new Session();
++    session.connect();
++    session.post('Runtime.enable');`, false);
++})().then(common.mustCall());
 diff --git a/test/parallel/test-tls-write-after-wrap.js b/test/parallel/test-tls-write-after-wrap.js
 new file mode 100644
 index 000000000000..28a321474dcc
