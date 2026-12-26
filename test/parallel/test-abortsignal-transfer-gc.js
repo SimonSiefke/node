@@ -68,6 +68,8 @@ test('observed signals are still aborted after gc', async () => {
     if (reasons.length === 3) resolve();
   }, 3);
   (() => {
+    // Not used, so only the ports of this transfer are closed.
+    transfer(controller.signal);
     transfer(controller.signal).addEventListener('abort', listener);
     // The port of the first source is closed before the second one is aborted.
     AbortSignal.any([transfer(transferableAbortController().signal), transfer(controller.signal)])
@@ -89,10 +91,17 @@ test('weakly observed signals are still aborted after gc', async () => {
   let promise;
   (() => {
     target.addEventListener('foo', common.mustNotCall(), { signal: transfer(controller.signal) });
+    // The port of the first source is closed before the second one is aborted.
+    const signal = AbortSignal.any([transfer(transferableAbortController().signal), transfer(controller.signal)]);
+    target.addEventListener('foo', common.mustNotCall(), { signal });
     promise = aborted(transfer(controller.signal), resource);
+    // The original signal is only observed weakly, and the received one is not used.
+    const original = transferableAbortSignal(AbortSignal.any([controller.signal]));
+    target.addEventListener('foo', common.mustNotCall(), { signal: original });
+    transfer(original);
   })();
   await collectGarbage();
-  assert.strictEqual(getAbortAlgorithmCount(controller.signal), 2);
+  assert.strictEqual(getAbortAlgorithmCount(controller.signal), 3);
   controller.abort();
   await promise;
   target.dispatchEvent(new Event('foo'));
@@ -128,6 +137,7 @@ test('the original signal is not used and the received signal is observed', asyn
     for (const signal of [
       transfer(transferableAbortController().signal),
       AbortSignal.any([transfer(transferableAbortController().signal)]),
+      AbortSignal.any([new AbortController().signal]),
     ]) {
       target.addEventListener('foo', () => {}, { signal });
       onGC(signal, { ongc });
@@ -138,6 +148,6 @@ test('the original signal is not used and the received signal is observed', asyn
     composite.addEventListener('abort', listener);
     onGC(received, { ongc });
   })();
-  await gcUntil('signals collected', () => collected === 4);
+  await gcUntil('signals collected', () => collected === 5);
   assert.ok(target);
 });
