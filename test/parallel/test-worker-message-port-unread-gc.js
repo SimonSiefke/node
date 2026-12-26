@@ -7,51 +7,39 @@ const common = require('../common');
 const assert = require('assert');
 const { onGC, gcUntil } = require('../common/gc');
 const { MessageChannel, receiveMessageOnPort } = require('worker_threads');
-const { setTimeout } = require('timers/promises');
 
-const count = 10;
-let collected = 0;
-
+// Returns a port with an unread message whose other side is closed.
 function createAbandonedPort() {
   const { port1, port2 } = new MessageChannel();
-  onGC(port2, { ongc() { collected++; } });
   port1.postMessage('message');
   port1.close();
+  return port2;
 }
 
+let collected = false;
+
 (async () => {
-  // The messages can still be received later.
-  const first = new MessageChannel();
-  first.port1.postMessage('first');
-  first.port1.close();
-  const second = new MessageChannel();
-  second.port1.postMessage('second');
-  second.port1.close();
-  second.port2.on('close', common.mustCall());
+  const read = createAbandonedPort();
+  let started = createAbandonedPort();
+  let closed = createAbandonedPort();
+  onGC(createAbandonedPort(), { ongc() { collected = true; } });
 
-  // The port of an open channel is kept.
-  const { port1 } = (() => {
-    const { port1, port2 } = new MessageChannel();
-    port2.on('message', common.mustCall((message) => {
-      assert.strictEqual(message, 'third');
-      port2.close();
-    }));
-    return { port1 };
-  })();
+  // The port of an open channel is kept, so the other side is not closed.
+  const { port1 } = new MessageChannel();
+  port1.postMessage('message');
+  port1.on('close', common.mustNotCall());
 
-  for (let i = 0; i < count; i++) createAbandonedPort();
-  await gcUntil('ports are garbage collected', () => collected === count);
+  await gcUntil('port is garbage collected', () => collected);
 
-  assert.deepStrictEqual(receiveMessageOnPort(first.port2), { message: 'first' });
-  assert.strictEqual(receiveMessageOnPort(first.port2), undefined);
+  // The message can still be received.
+  assert.deepStrictEqual(receiveMessageOnPort(read), { message: 'message' });
+  assert.strictEqual(receiveMessageOnPort(read), undefined);
 
-  // Once it is started, the port is kept until it is closed.
-  second.port2.on('message', common.mustCall((message) => {
-    assert.strictEqual(message, 'second');
-  }));
-  second.port2 = undefined;
+  // Once it is started or closed, the port is kept until the 'close' event.
+  started.on('message', common.mustCall());
+  started.on('close', common.mustCall());
+  started = undefined;
+  closed.close(common.mustCall());
+  closed = undefined;
   globalThis.gc();
-
-  port1.postMessage('third');
-  await setTimeout(1);
 })().then(common.mustCall());

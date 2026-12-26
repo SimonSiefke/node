@@ -721,6 +721,10 @@ void MessagePort::TriggerAsync() {
 void MessagePort::Close(v8::Local<v8::Value> close_callback) {
   Debug(this, "Closing message port, data set = %d", static_cast<int>(!!data_));
 
+  // Keep the object until the 'close' event has been emitted. It is empty if
+  // the port is closed because it has been garbage collected.
+  if (!persistent().IsEmpty()) ClearWeak();
+
   if (data_) {
     // Wrap this call with accessing the mutex, so that TriggerAsync()
     // can check IsHandleClosing() without race conditions.
