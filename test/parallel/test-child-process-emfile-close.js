@@ -1,7 +1,7 @@
 'use strict';
 
 // When there are not enough file descriptors to spawn a process, the pipes that
-// were already opened should be closed.
+// were already opened should be closed, without affecting other handles.
 
 const common = require('../common');
 if (common.isWindows)
@@ -9,6 +9,7 @@ if (common.isWindows)
 
 const assert = require('assert');
 const { execSync, spawn } = require('child_process');
+const dgram = require('dgram');
 const fs = require('fs');
 
 if (process.argv[2] !== 'child') {
@@ -37,11 +38,15 @@ function spawnWithFreeDescriptors(free) {
   closeAll(fds.splice(0, free));
   const child = spawn(process.execPath, ['--version']);
   closeAll(fds);
+  // Another handle that is created before the process handle is closed.
+  const socket = dgram.createSocket('udp4');
   return new Promise((resolve) => {
-    child.on('error', common.mustCall((err) => {
+    // With 6 free descriptors, the process can start when libuv uses
+    // posix_spawn(), which only needs the descriptors of the three pipes.
+    child.on('error', common.mustCallAtLeast((err) => {
       assert.strictEqual(err.code, 'EMFILE');
-    }));
-    child.on('close', () => setImmediate(resolve));
+    }, 0));
+    child.on('close', () => setImmediate(() => socket.close(() => setImmediate(resolve))));
   });
 }
 
@@ -55,8 +60,11 @@ function spawnWithFreeDescriptors(free) {
   closeAll(fds);
   const available = fds.length;
 
-  for (const free of [2, 4, 6, 7])
+  for (const free of [2, 4, 6, 7]) {
     await spawnWithFreeDescriptors(free);
+    // This visits all handles, and does not return if their list is broken.
+    process.report.getReport();
+  }
 
   fds = openAll();
   closeAll(fds);

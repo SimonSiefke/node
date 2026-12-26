@@ -26,8 +26,14 @@ const count = () => queryObjects(ChildProcess, { format: 'count' });
 
   // A process that is running is not affected.
   const { promise, resolve } = Promise.withResolvers();
-  spawn(process.execPath, ['-e', 'setTimeout(() => {}, 200)'])
-    .on('exit', common.mustCall((code) => resolve(code)));
-  globalThis.gc();
+  // Without pipes, nothing else keeps the ChildProcess in memory.
+  (() => {
+    spawn(process.execPath, ['-e', 'setTimeout(() => {}, 200)'], { stdio: 'ignore' })
+      .on('exit', common.mustCall((code) => resolve(code)));
+  })();
+  for (let i = 0; i < 5; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+    globalThis.gc();
+  }
   assert.strictEqual(await promise, 0);
 })().then(common.mustCall());
