@@ -51,6 +51,14 @@ function connect() {
   setImmediate(() => session.destroy());
 }
 
+// The same for a TLS socket.
+{
+  const session = http2.connect('https://example.org', { lookup: common.mustCall() });
+  session.on('error', common.mustNotCall());
+  session.on('close', common.mustCall());
+  setImmediate(() => session.destroy());
+}
+
 // The session is destroyed right before the socket would connect.
 {
   const session = http2.connect('http://127.0.0.1:1');
@@ -72,4 +80,19 @@ function connect() {
   session.on('error', common.mustCall((err) => assert.strictEqual(err, error)));
   session.on('close', common.mustCall());
   setImmediate(() => lower.destroy(error));
+}
+
+// The session also closes if the first address of the lower socket failed.
+{
+  const addresses = [{ address: '::1', family: 6 }, { address: '127.0.0.1', family: 4 }];
+  const lookup = common.mustCall((host, options, callback) => setImmediate(callback, null, addresses));
+  const lower = net.connect({ host: 'example.org', port: 1, lookup, autoSelectFamily: true });
+  const session = http2.connect('https://example.org', { socket: lower });
+  session.on('error', common.mustNotCall());
+  session.on('close', common.mustCall());
+  let attempts = 0;
+  lower.on('connectionAttempt', common.mustCall(() => {
+    if (++attempts === 2)
+      session.destroy();
+  }, 2));
 }
