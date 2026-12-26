@@ -6,10 +6,12 @@
 
 const common = require('../common');
 const assert = require('assert');
-const { once } = require('events');
+const { EventEmitter, getEventListeners, once } = require('events');
 const { getAbortAlgorithmCount } = require('internal/abort_controller');
 const { test } = require('node:test');
+const { setTimeout } = require('timers/promises');
 const { aborted, transferableAbortController, transferableAbortSignal } = require('util');
+const { queryObjects } = require('v8');
 const { Worker } = require('worker_threads');
 const { gcUntil, onGC } = require('../common/gc');
 
@@ -30,20 +32,28 @@ test('the received signal is not used', async () => {
   }
   assert.strictEqual(getAbortAlgorithmCount(signal), 10);
   await gcUntil('ports closed', () => getAbortAlgorithmCount(signal) === 0);
+  // The original signal doesn't keep the closed ports either.
+  await gcUntil('ports collected', () => queryObjects(MessagePort, { format: 'count' }) < 10);
 });
 
 test('the original signal is not used', async () => {
   let collected = 0;
+  const ongc = () => { collected++; };
+  const listener = common.mustNotCall();
   const run = () => {
     const signal = transfer(transferableAbortController().signal);
-    // This can not happen any more, so it doesn't keep the signal alive.
-    signal.addEventListener('abort', common.mustNotCall());
-    onGC(signal, { ongc() { collected++; } });
+    // This can not happen any more, so it doesn't keep the signals alive.
+    signal.addEventListener('abort', listener);
+    onGC(signal, { ongc });
+    // The listener of the composite signal also uses its source.
+    const composite = AbortSignal.any([signal]);
+    composite.addEventListener('abort', () => listener(signal));
+    onGC(composite, { ongc });
   };
   for (let i = 0; i < 10; i++) {
     run();
   }
-  await gcUntil('signals collected', () => collected === 10);
+  await gcUntil('signals collected', () => collected === 20);
 });
 
 test('the worker has exited', async () => {
@@ -90,22 +100,50 @@ test('weakly observed signals are still aborted after gc', async () => {
   const resource = {};
   let promise;
   (() => {
-    target.addEventListener('foo', common.mustNotCall(), { signal: transfer(controller.signal) });
+    target.addEventListener('foo', () => {}, { signal: transfer(controller.signal) });
     // The port of the first source is closed before the second one is aborted.
     const signal = AbortSignal.any([transfer(transferableAbortController().signal), transfer(controller.signal)]);
-    target.addEventListener('foo', common.mustNotCall(), { signal });
+    target.addEventListener('foo', () => {}, { signal });
     promise = aborted(transfer(controller.signal), resource);
     // The original signal is only observed weakly, and the received one is not used.
     const original = transferableAbortSignal(AbortSignal.any([controller.signal]));
-    target.addEventListener('foo', common.mustNotCall(), { signal: original });
+    target.addEventListener('foo', () => {}, { signal: original });
     transfer(original);
   })();
   await collectGarbage();
   assert.strictEqual(getAbortAlgorithmCount(controller.signal), 3);
   controller.abort();
   await promise;
-  target.dispatchEvent(new Event('foo'));
+  assert.strictEqual(getEventListeners(target, 'foo').length, 0);
   assert.ok(resource);
+});
+
+test('signals are still aborted by a source that is collected', async () => {
+  const emitter = new EventEmitter();
+  const target = new EventTarget();
+  // This only forwards the events of the emitter, which doesn't reference it.
+  const source = () => ({
+    aborted: false,
+    addEventListener: (type, listener) => emitter.on(type, listener),
+    removeEventListener: (type, listener) => emitter.off(type, listener),
+  });
+  const signal = AbortSignal.any([source(), new AbortController().signal]);
+  target.addEventListener('foo', () => {}, { signal });
+  await collectGarbage();
+  emitter.emit('abort');
+  assert.strictEqual(signal.aborted, true);
+  assert.strictEqual(getEventListeners(target, 'foo').length, 0);
+});
+
+test('frozen signals can be received', async () => {
+  const controller = transferableAbortController();
+  const signal = Object.freeze(transfer(controller.signal));
+  const composite = Object.freeze(AbortSignal.any([transfer(transferableAbortController().signal)]));
+  const promise = assert.rejects(setTimeout(2 ** 30, null, { signal }), { name: 'AbortError' });
+  controller.abort();
+  await promise;
+  await collectGarbage();
+  assert.strictEqual(composite.aborted, false);
 });
 
 test('weakly observed timeout signals are kept with their observer', async () => {
