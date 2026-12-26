@@ -9,11 +9,10 @@ const assert = require('assert');
 const { AsyncLocalStorage } = require('async_hooks');
 const { finished } = require('stream');
 const { finished: finishedPromise } = require('stream/promises');
+const { queryObjects } = require('v8');
 const { gcUntil, onGC } = require('../common/gc');
 
 const { signal } = new AbortController();
-const pending = () => new ReadableStream({ pull: () => new Promise(() => {}) });
-const pendingWritable = () => new WritableStream({ write: () => new Promise(() => {}) });
 
 async function testReleased(name, run) {
   let count = 0;
@@ -29,13 +28,35 @@ async function testReleased(name, run) {
 (async () => {
   // The signal does not keep the stream.
   await testReleased('web stream', () => {
-    const stream = pending();
+    const stream = new ReadableStream();
     finished(stream, { signal }, common.mustNotCall())();
     return stream;
   });
 
+  // The stream does not keep the async context.
+  const storage = new AsyncLocalStorage();
+  const streams = [];
+  await testReleased('store', () => {
+    const store = {};
+    const stream = new ReadableStream();
+    streams.push(stream);
+    storage.run(store, () => finished(stream, common.mustNotCall())());
+    return store;
+  });
+
+  // The stream does not keep a promise for every call.
+  {
+    const stream = new ReadableStream();
+    const count = () => queryObjects(Promise, { format: 'count' });
+    const before = count();
+    for (let i = 0; i < 100; i++) {
+      finished(stream, common.mustNotCall())();
+    }
+    assert.ok(count() - before < 50);
+  }
+
   // The stream does not keep the callback.
-  for (const stream of [pending(), pendingWritable()]) {
+  for (const stream of [new ReadableStream(), new WritableStream()]) {
     await testReleased('callback', () => {
       const callback = () => {};
       finished(stream, callback)();
@@ -43,11 +64,11 @@ async function testReleased(name, run) {
     });
     await testReleased('aborted', common.mustCallAtLeast(async () => {
       const reason = {};
-      await assert.rejects(finishedPromise(stream, { signal: AbortSignal.abort(reason), cleanup: true }), {
+      await assert.rejects(finishedPromise(stream, { signal: AbortSignal.abort(reason) }), {
         name: 'AbortError',
       });
       const controller = new AbortController();
-      const promise = finishedPromise(stream, { signal: controller.signal, cleanup: true });
+      const promise = finishedPromise(stream, { signal: controller.signal });
       controller.abort(reason);
       await assert.rejects(promise, { name: 'AbortError' });
       return reason;
@@ -75,7 +96,10 @@ async function testReleased(name, run) {
   const add = (name) => finished(stream, common.mustSucceed(() => {
     calls.push([name, storage.getStore()]);
   }));
-  storage.run(1, () => add('a'));
+  storage.run(1, common.mustCall(() => {
+    add('a');
+    assert.strictEqual(storage.getStore(), 1);
+  }));
   finished(stream, common.mustNotCall())();
   storage.run(2, () => add('b'));
   add('c');
