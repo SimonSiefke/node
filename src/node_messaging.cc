@@ -721,6 +721,10 @@ void MessagePort::TriggerAsync() {
 void MessagePort::Close(v8::Local<v8::Value> close_callback) {
   Debug(this, "Closing message port, data set = %d", static_cast<int>(!!data_));
 
+  // Keep the object until the 'close' event has been emitted. It is empty if
+  // the port is closed because it has been garbage collected.
+  if (!persistent().IsEmpty()) ClearWeak();
+
   if (data_) {
     // Wrap this call with accessing the mutex, so that TriggerAsync()
     // can check IsHandleClosing() without race conditions.
@@ -874,7 +878,12 @@ void MessagePort::OnMessage(MessageProcessingMode mode) {
         goto reschedule;
       }
     }
-    if (payload == env()->no_message_symbol()) break;
+    if (payload == env()->no_message_symbol()) {
+      // If the other side is closed and nobody receives the remaining messages,
+      // the port does not need to be kept alive until it is closed.
+      if (IsAbandoned()) MakeWeak();
+      break;
+    }
 
     if (!env()->can_call_into_js()) {
       Debug(this, "MessagePort drains queue because !can_call_into_js()");
@@ -901,6 +910,13 @@ void MessagePort::OnMessage(MessageProcessingMode mode) {
       return;
     }
   }
+}
+
+bool MessagePort::IsAbandoned() const {
+  if (receiving_messages_ || IsDetached()) return false;
+  Mutex::ScopedLock lock(data_->mutex_);
+  return !data_->incoming_messages_.empty() &&
+         data_->incoming_messages_.back()->IsCloseMessage();
 }
 
 void MessagePort::OnClose() {
@@ -1121,6 +1137,7 @@ void MessagePort::PostMessage(const FunctionCallbackInfo<Value>& args) {
 void MessagePort::Start() {
   Debug(this, "Start receiving messages");
   receiving_messages_ = true;
+  ClearWeak();
   Mutex::ScopedLock lock(data_->mutex_);
   if (!data_->incoming_messages_.empty())
     TriggerAsync();
