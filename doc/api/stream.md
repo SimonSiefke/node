@@ -3004,6 +3004,12 @@ failure, this can cause event listener leaks and swallowed errors. If the last
 stream is readable, dangling event listeners will be removed so that the last
 stream can be consumed later.
 
+If the `end` option of [`stream/promises.pipeline()`][stream-pipeline-promise]
+is `false`, dangling event listeners will also be removed from the last stream.
+If the pipeline failed or the last stream is not readable, a single `'error'`
+listener stays, which ignores errors that are emitted after the pipeline is
+done.
+
 `stream.pipeline()` closes all the streams when an error is raised.
 The `IncomingRequest` usage with `pipeline` could lead to an unexpected behavior
 once it would destroy the socket without sending the expected response.
