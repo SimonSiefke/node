@@ -1,0 +1,13 @@
+diff --git a/src/node_http2.cc b/src/node_http2.cc
+index 30a18d74e524..a165e8887a2b 100644
+--- a/src/node_http2.cc
++++ b/src/node_http2.cc
+@@ -2196,8 +2196,6 @@ uint8_t Http2Session::SendPendingData() {
+   size_t count = outgoing_buffers_.size();
+   if (count == 0) {
+     ClearOutgoing(0);
+-    // Canceled requests may have been removed from the queue of nghttp2.
+-    MaybeNotifyGracefulCloseComplete();
+     return 0;
+   }
+   MaybeStackBuffer<uv_buf_t, 32> bufs;

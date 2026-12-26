@@ -1,0 +1,60 @@
+name: Review build 36
+
+# Temporary build for a review. Only for this fork.
+
+on:
+  push:
+    branches: [ci/review-pr36]
+
+env:
+  CLANG_VERSION: '19'
+  RUSTC_VERSION: '1.88'
+  CC: sccache clang-19
+  CXX: sccache clang++-19
+  SCCACHE_GHA_ENABLED: 'true'
+  SCCACHE_IDLE_TIMEOUT: '0'
+  CARGO_BUILD_RUSTC_WRAPPER: sccache
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Clang and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y "clang-$CLANG_VERSION" "llvm-$CLANG_VERSION" ninja-build
+      - name: Install Rust
+        run: rustup override set "$RUSTC_VERSION"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.15'
+          allow-prereleases: true
+      - uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
+        with:
+          version: v0.19.0
+      - name: Compile the changed file first
+        run: |
+          ./configure --ninja --v8-enable-temporal-support
+          ninja -C out/Release "$(ninja -C out/Release -t targets all | grep -oE '^[^:]*libnode[^:]*node_http2\.o' | head -1)"
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/binaries"
+          ninja -C out/Release node
+          cp out/Release/node "$RUNNER_TEMP/binaries/node-fix"
+      - name: Build without the second part
+        run: |
+          git apply leak-patches/without-graceful.patch
+          ninja -C out/Release node
+          cp out/Release/node "$RUNNER_TEMP/binaries/node-without-graceful"
+          cd "$RUNNER_TEMP/binaries" && sha256sum node-* | tee SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: review-36
+          path: ${{ runner.temp }}/binaries
