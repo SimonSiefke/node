@@ -2196,6 +2196,8 @@ uint8_t Http2Session::SendPendingData() {
   size_t count = outgoing_buffers_.size();
   if (count == 0) {
     ClearOutgoing(0);
+    // Canceled requests may have been removed from the queue of nghttp2.
+    MaybeNotifyGracefulCloseComplete();
     return 0;
   }
   MaybeStackBuffer<uv_buf_t, 32> bufs;
@@ -2856,6 +2858,22 @@ void Http2Stream::FlushRstStream() {
       NGHTTP2_FLAG_NONE,
       id_,
       code_), 0);
+
+  // If the request of a client stream has not been sent yet, for example
+  // because the maximum number of concurrent streams is reached, nghttp2 only
+  // marks it as canceled. It reports the stream as closed when the request
+  // would have been sent, which may never happen, so report it here.
+  if (session_->type() != NGHTTP2_SESSION_CLIENT || is_destroyed() ||
+      is_closed() || stream() != nullptr) {
+    return;
+  }
+  BaseObjectPtr<Http2Stream> strong_ref{this};
+  env()->SetImmediate([strong_ref](Environment* env) {
+    Http2Session* session = strong_ref->session();
+    if (session == nullptr || strong_ref->is_closed()) return;
+    Http2Session::OnStreamClose(
+        session->session(), strong_ref->id(), strong_ref->code(), session);
+  });
 }
 
 

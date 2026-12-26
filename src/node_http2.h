@@ -1115,6 +1115,7 @@ class Http2Session : public AsyncWrap,
   void MaybeNotifyGracefulCloseComplete();
 
   friend class Http2Scope;
+  friend class Http2Stream;
   friend class Http2StreamListener;
 
   // Flag to indicate that JavaScript has initiated a graceful closure
