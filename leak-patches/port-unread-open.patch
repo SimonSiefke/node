@@ -1,0 +1,79 @@
+diff --git a/src/node_messaging.cc b/src/node_messaging.cc
+index c412659ed12a..ef289831204d 100644
+--- a/src/node_messaging.cc
++++ b/src/node_messaging.cc
+@@ -721,6 +721,10 @@ void MessagePort::TriggerAsync() {
+ void MessagePort::Close(v8::Local<v8::Value> close_callback) {
+   Debug(this, "Closing message port, data set = %d", static_cast<int>(!!data_));
+ 
++  // Keep the object until the 'close' event has been emitted. It is empty if
++  // the port is closed because it has been garbage collected.
++  if (!persistent().IsEmpty()) ClearWeak();
++
+   if (data_) {
+     // Wrap this call with accessing the mutex, so that TriggerAsync()
+     // can check IsHandleClosing() without race conditions.
+@@ -874,7 +878,12 @@ void MessagePort::OnMessage(MessageProcessingMode mode) {
+         goto reschedule;
+       }
+     }
+-    if (payload == env()->no_message_symbol()) break;
++    if (payload == env()->no_message_symbol()) {
++      // If the other side is closed and nobody receives the remaining messages,
++      // the port does not need to be kept alive until it is closed.
++      if (IsAbandoned()) MakeWeak();
++      break;
++    }
+ 
+     if (!env()->can_call_into_js()) {
+       Debug(this, "MessagePort drains queue because !can_call_into_js()");
+@@ -903,6 +912,12 @@ void MessagePort::OnMessage(MessageProcessingMode mode) {
+   }
+ }
+ 
++bool MessagePort::IsAbandoned() const {
++  if (receiving_messages_ || IsDetached()) return false;
++  Mutex::ScopedLock lock(data_->mutex_);
++  return !data_->incoming_messages_.empty();
++}
++
+ void MessagePort::OnClose() {
+   Debug(this, "MessagePort::OnClose()");
+   if (data_) {
+@@ -1121,6 +1136,7 @@ void MessagePort::PostMessage(const FunctionCallbackInfo<Value>& args) {
+ void MessagePort::Start() {
+   Debug(this, "Start receiving messages");
+   receiving_messages_ = true;
++  ClearWeak();
+   Mutex::ScopedLock lock(data_->mutex_);
+   if (!data_->incoming_messages_.empty())
+     TriggerAsync();
+diff --git a/src/node_messaging.h b/src/node_messaging.h
+index 0abd7da3bf02..7282135491c4 100644
+--- a/src/node_messaging.h
++++ b/src/node_messaging.h
+@@ -310,6 +310,10 @@ class MessagePort : public HandleWrap {
+       MessageProcessingMode mode,
+       v8::Local<v8::Value>* port_list = nullptr);
+ 
++  // Whether the other side is closed, but there are messages left that nobody
++  // is receiving. The port is only closed after they have been received.
++  bool IsAbandoned() const;
++
+   std::unique_ptr<MessagePortData> data_ = nullptr;
+   bool receiving_messages_ = false;
+   uv_async_t async_;
+diff --git a/src/node_process_methods.cc b/src/node_process_methods.cc
+index 7b915305f6af..e3458341c069 100644
+--- a/src/node_process_methods.cc
++++ b/src/node_process_methods.cc
+@@ -318,8 +318,7 @@ void GetActiveHandles(const FunctionCallbackInfo<Value>& args) {
+ 
+   LocalVector<Value> handle_v(env->isolate());
+   for (auto w : *env->handle_wrap_queue()) {
+-    if (!HandleWrap::HasRef(w))
+-      continue;
++    if (w->persistent().IsEmpty() || !HandleWrap::HasRef(w)) continue;
+     handle_v.emplace_back(w->GetOwner());
+   }
+   args.GetReturnValue().Set(

@@ -8,7 +8,7 @@ on:
     branches: [ci/review-builds-1]
 
 env:
-  FIXES: spawn port-move port-unread
+  FIXES: port-unread port-unread-open port-unread-nostart
   MODULES_PATH: /tmp/node-builtin-modules-path/xxxxxxxxxxxxxxxxxxxx
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'
