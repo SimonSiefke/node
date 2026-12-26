@@ -42,7 +42,8 @@ jobs:
       - name: Compile the changed file first
         run: |
           ./configure --ninja --v8-enable-temporal-support
-          ninja -C out/Release "$(ninja -C out/Release -t targets all | grep -oE '^[^:]*libnode[^:]*node_http2\.o' | head -1)"
+          grep -m3 'node_http2' -r out/Release --include='*.ninja' | cut -c1-300 || true
+          ninja -C out/Release '../../src/node_http2.cc^'
       - name: Build
         run: |
           mkdir -p "$RUNNER_TEMP/binaries"
