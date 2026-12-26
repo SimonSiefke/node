@@ -15,6 +15,14 @@ const { gcUntil, onGC } = require('../common/gc');
 
 const transfer = (signal) => structuredClone(signal, { transfer: [signal] });
 
+// The ports of a collected signal are closed after some rounds.
+async function collectGarbage() {
+  for (let i = 0; i < 10; i++) {
+    globalThis.gc();
+    await new Promise(setImmediate);
+  }
+}
+
 test('the received signal is not used', async () => {
   const { signal } = transferableAbortController();
   for (let i = 0; i < 10; i++) {
@@ -61,14 +69,13 @@ test('observed signals are still aborted after gc', async () => {
   }, 3);
   (() => {
     transfer(controller.signal).addEventListener('abort', listener);
-    AbortSignal.any([transfer(controller.signal)]).addEventListener('abort', listener);
+    // The port of the first source is closed before the second one is aborted.
+    AbortSignal.any([transfer(transferableAbortController().signal), transfer(controller.signal)])
+      .addEventListener('abort', listener);
     // Transferred twice.
     transfer(transferableAbortSignal(transfer(controller.signal))).addEventListener('abort', listener);
   })();
-  for (let i = 0; i < 5; i++) {
-    globalThis.gc();
-    await new Promise(setImmediate);
-  }
+  await collectGarbage();
   assert.strictEqual(getAbortAlgorithmCount(controller.signal), 3);
   controller.abort('reason');
   await promise;
@@ -84,10 +91,7 @@ test('weakly observed signals are still aborted after gc', async () => {
     target.addEventListener('foo', common.mustNotCall(), { signal: transfer(controller.signal) });
     promise = aborted(transfer(controller.signal), resource);
   })();
-  for (let i = 0; i < 5; i++) {
-    globalThis.gc();
-    await new Promise(setImmediate);
-  }
+  await collectGarbage();
   assert.strictEqual(getAbortAlgorithmCount(controller.signal), 2);
   controller.abort();
   await promise;
@@ -95,22 +99,45 @@ test('weakly observed signals are still aborted after gc', async () => {
   assert.ok(resource);
 });
 
+test('weakly observed timeout signals are kept with their observer', async () => {
+  let target = new EventTarget();
+  let resource = {};
+  const refs = (() => {
+    const signals = [1, 2].map(() => AbortSignal.timeout(common.platformTimeout(3_600_000)));
+    target.addEventListener('foo', common.mustNotCall(), { signal: signals[0] });
+    aborted(signals[1], resource);
+    return signals.map((signal) => new WeakRef(signal));
+  })();
+  const countSignals = () => refs.filter((ref) => ref.deref() !== undefined).length;
+  await collectGarbage();
+  assert.strictEqual(countSignals(), 2);
+  // They are released with the event target and the resource.
+  target = resource = undefined;
+  await gcUntil('signals collected', () => countSignals() === 0);
+});
+
 test('the original signal is not used and the received signal is observed', async () => {
   let collected = 0;
   const ongc = () => { collected++; };
   const listener = common.mustNotCall();
+  const target = new EventTarget();
   await (async () => {
     const received = transfer(transferableAbortController().signal);
     const composite = AbortSignal.any([transfer(transferableAbortController().signal)]);
-    composite.addEventListener('abort', listener);
     onGC(composite, { ongc });
-    // The ports are closed before the listener is added.
-    for (let i = 0; i < 10; i++) {
-      globalThis.gc();
-      await new Promise(setImmediate);
+    for (const signal of [
+      transfer(transferableAbortController().signal),
+      AbortSignal.any([transfer(transferableAbortController().signal)]),
+    ]) {
+      target.addEventListener('foo', () => {}, { signal });
+      onGC(signal, { ongc });
     }
+    // The ports are closed before the 'abort' listeners are added.
+    await collectGarbage();
     received.addEventListener('abort', listener);
+    composite.addEventListener('abort', listener);
     onGC(received, { ongc });
   })();
-  await gcUntil('signals collected', () => collected === 2);
+  await gcUntil('signals collected', () => collected === 4);
+  assert.ok(target);
 });
