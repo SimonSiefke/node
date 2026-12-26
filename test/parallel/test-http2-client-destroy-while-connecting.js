@@ -10,6 +10,7 @@ if (!common.hasCrypto)
 const assert = require('assert');
 const http2 = require('http2');
 const net = require('net');
+const tls = require('tls');
 
 function connect() {
   // The lookup never finishes, so the socket never connects.
@@ -31,6 +32,7 @@ function connect() {
   const error = new Error('stop');
   const session = connect();
   session.on('error', common.mustCall((err) => assert.strictEqual(err, error)));
+  session.socket.on('error', common.mustCall((err) => assert.strictEqual(err, error)));
   setImmediate(() => session.destroy(error));
 }
 
@@ -47,4 +49,27 @@ function connect() {
   stream.on('error', common.expectsError({ code: 'ERR_HTTP2_STREAM_CANCEL' }));
   stream.on('close', common.mustCall());
   setImmediate(() => session.destroy());
+}
+
+// The session is destroyed right before the socket would connect.
+{
+  const session = http2.connect('http://127.0.0.1:1');
+  session.on('connect', common.mustNotCall());
+  session.on('error', common.mustNotCall());
+  session.on('close', common.mustCall());
+  session.socket.on('connectionAttempt', common.mustCall(() => session.destroy()));
+}
+
+// If the connection of the lower socket fails, the TLS socket emits the error
+// only once.
+{
+  const error = new Error('stop');
+  const lower = net.connect({ host: 'example.org', port: 443, lookup: common.mustCall() });
+  const socket = tls.connect({ socket: lower, ALPNProtocols: ['h2'] });
+  socket.on('error', common.mustCall((err) => assert.strictEqual(err, error)));
+  socket.on('close', common.mustCall());
+  const session = http2.connect('https://example.org', { createConnection: () => socket });
+  session.on('error', common.mustCall((err) => assert.strictEqual(err, error)));
+  session.on('close', common.mustCall());
+  setImmediate(() => lower.destroy(error));
 }
