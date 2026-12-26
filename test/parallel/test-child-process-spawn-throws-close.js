@@ -15,6 +15,8 @@ for (const options of [
   { stdio: ['pipe', 'overlapped', 'invalid'] },
   { stdio: ['pipe', 'ipc', 'ipc'] },
   { stdio: ['pipe', 'pipe', {}] },
+  // An error of the operating system.
+  { stdio: ['pipe', 'overlapped', 999] },
 ]) {
   assert.throws(() => spawn(process.execPath, options), Error);
 }
