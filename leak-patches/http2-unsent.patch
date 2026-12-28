@@ -1,0 +1,60 @@
+diff --git a/src/node_http2.cc b/src/node_http2.cc
+index b36539841022..05053da89744 100644
+--- a/src/node_http2.cc
++++ b/src/node_http2.cc
+@@ -2196,6 +2196,20 @@ uint8_t Http2Session::SendPendingData() {
+   size_t count = outgoing_buffers_.size();
+   if (count == 0) {
+     ClearOutgoing(0);
++    // Canceled requests may have been removed from the queue of nghttp2, so
++    // check again if the session can be closed. Do this in the next turn,
++    // because this can be called while a finished write is being processed.
++    if (IsGracefulCloseInitiated()) {
++      env()->SetImmediate([strong_ref = BaseObjectPtr<Http2Session>(this)](
++                              Environment* env) {
++        // If there is a new write, this is checked when it has finished.
++        if (strong_ref->is_destroyed() || strong_ref->is_write_in_progress()) {
++          return;
++        }
++        strong_ref->MaybeStartReading();
++        strong_ref->MaybeNotifyGracefulCloseComplete();
++      });
++    }
+     return 0;
+   }
+   MaybeStackBuffer<uv_buf_t, 32> bufs;
+@@ -2856,6 +2870,22 @@ void Http2Stream::FlushRstStream() {
+       NGHTTP2_FLAG_NONE,
+       id_,
+       code_), 0);
++
++  // If the request of a client stream has not been sent yet, for example
++  // because the maximum number of concurrent streams is reached, nghttp2 only
++  // marks it as canceled. It reports the stream as closed when the request
++  // would have been sent, which may never happen, so report it here.
++  if (session_->type() != NGHTTP2_SESSION_CLIENT || is_destroyed() ||
++      is_closed() || stream() != nullptr) {
++    return;
++  }
++  BaseObjectPtr<Http2Stream> strong_ref{this};
++  env()->SetImmediate([strong_ref](Environment* env) {
++    Http2Session* session = strong_ref->session();
++    if (session == nullptr || strong_ref->is_closed()) return;
++    Http2Session::OnStreamClose(
++        session->session(), strong_ref->id(), strong_ref->code(), session);
++  });
+ }
+ 
+ 
+diff --git a/src/node_http2.h b/src/node_http2.h
+index 0ffaaadac6eb..edd9ccf71dab 100644
+--- a/src/node_http2.h
++++ b/src/node_http2.h
+@@ -1115,6 +1115,7 @@ class Http2Session : public AsyncWrap,
+   void MaybeNotifyGracefulCloseComplete();
+ 
+   friend class Http2Scope;
++  friend class Http2Stream;
+   friend class Http2StreamListener;
+ 
+   // Flag to indicate that JavaScript has initiated a graceful closure
