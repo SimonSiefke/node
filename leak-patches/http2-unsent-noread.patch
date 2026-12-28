@@ -1,18 +1,20 @@
 diff --git a/src/node_http2.cc b/src/node_http2.cc
-index b36539841022..7bd633f00a48 100644
+index b36539841022..7e54b2f4251c 100644
 --- a/src/node_http2.cc
 +++ b/src/node_http2.cc
-@@ -2196,6 +2196,19 @@ uint8_t Http2Session::SendPendingData() {
-   size_t count = outgoing_buffers_.size();
-   if (count == 0) {
-     ClearOutgoing(0);
-+    // Canceled requests may have been removed from the queue of nghttp2, so
-+    // check again if the session can be closed. Do this in the next turn,
-+    // because this can be called while a finished write is being processed.
-+    if (IsGracefulCloseInitiated()) {
-+      env()->SetImmediate([strong_ref = BaseObjectPtr<Http2Session>(this)](
-+                              Environment* env) {
-+        // If there is a new write, this is checked when it has finished.
+@@ -1430,8 +1430,22 @@ int Http2Session::OnStreamClose(nghttp2_session* handle,
+   BaseObjectPtr<Http2Stream> stream = session->FindStream(id);
+   // Intentionally ignore the callback if the stream does not exist or has
+   // already been destroyed
+-  if (!stream || stream->is_destroyed())
++  if (!stream || stream->is_destroyed()) {
++    // This can be a canceled request that nghttp2 has removed from its queue.
++    // Reading can be stopped and a graceful close can be waiting because of it.
++    // Check that in the next turn, because nghttp2 is still running here.
++    if (session->IsGracefulCloseInitiated()) {
++      env->SetImmediate([strong_ref = BaseObjectPtr<Http2Session>(session)](
++                            Environment* env) {
++        // If there is a write, this is checked when it has finished.
 +        if (strong_ref->is_destroyed() || strong_ref->is_write_in_progress()) {
 +          return;
 +        }
@@ -20,9 +22,11 @@ index b36539841022..7bd633f00a48 100644
 +      });
 +    }
      return 0;
-   }
-   MaybeStackBuffer<uv_buf_t, 32> bufs;
-@@ -2856,6 +2869,22 @@ void Http2Stream::FlushRstStream() {
++  }
+ 
+   stream->Close(code);
+ 
+@@ -2856,6 +2870,22 @@ void Http2Stream::FlushRstStream() {
        NGHTTP2_FLAG_NONE,
        id_,
        code_), 0);
