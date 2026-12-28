@@ -3,6 +3,7 @@
 const assert = require('node:assert')
 const { pipeline } = require('node:stream')
 const util = require('../core/util.js')
+const { runWithoutAsyncContext } = require('../util/async-context')
 const {
   RequestContentLengthMismatchError,
   ResponseContentLengthMismatchError,
@@ -304,8 +305,10 @@ function connectH2 (client, socket) {
 
   const http2InitialWindowSize = client[kHTTP2Options].sessionOptions?.initialWindowSize
   const http2ConnectionWindowSize = client[kHTTP2Options].connectionWindowSize
+  const pingInterval = client[kHTTP2Options].pingInterval
 
-  const session = http2.connect(client[kUrl], {
+  // The HTTP/2 session can be shared by later requests.
+  const session = runWithoutAsyncContext(http2.connect, client[kUrl], {
     createConnection: () => socket,
     peerMaxConcurrentStreams: client[kHTTP2Options].maxConcurrentStreams,
     settings: {
@@ -335,7 +338,9 @@ function connectH2 (client, socket) {
     // refH2Session/unrefH2Session.
     refed: true,
     ping: {
-      interval: client[kHTTP2Options].pingInterval === 0 ? null : setInterval(onHttp2SendPing, client[kHTTP2Options].pingInterval, session).unref(),
+      interval: pingInterval === 0
+        ? null
+        : runWithoutAsyncContext(setInterval, onHttp2SendPing, pingInterval, session).unref(),
       // Set while a periodic PING waits for its ack.
       pending: false
     }
@@ -658,7 +663,7 @@ function setHttp2IdleTimeout (session) {
 
   const state = session[kHTTP2SessionState]
   if (state.idleTimeout == null) {
-    state.idleTimeout = setTimeout(onHttp2SessionIdleTimeout, client[kKeepAliveDefaultTimeout], session).unref()
+    state.idleTimeout = runWithoutAsyncContext(setTimeout, onHttp2SessionIdleTimeout, client[kKeepAliveDefaultTimeout], session).unref()
   }
 }
 
