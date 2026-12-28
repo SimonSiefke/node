@@ -1,5 +1,5 @@
 diff --git a/src/node_messaging.cc b/src/node_messaging.cc
-index c412659ed12a..53c26655744c 100644
+index c412659ed12a..21127a9068e4 100644
 --- a/src/node_messaging.cc
 +++ b/src/node_messaging.cc
 @@ -721,6 +721,10 @@ void MessagePort::TriggerAsync() {
@@ -27,21 +27,22 @@ index c412659ed12a..53c26655744c 100644
  
      if (!env()->can_call_into_js()) {
        Debug(this, "MessagePort drains queue because !can_call_into_js()");
-@@ -903,6 +912,13 @@ void MessagePort::OnMessage(MessageProcessingMode mode) {
+@@ -903,6 +912,14 @@ void MessagePort::OnMessage(MessageProcessingMode mode) {
    }
  }
  
 +bool MessagePort::IsAbandoned() const {
 +  if (receiving_messages_ || IsDetached()) return false;
 +  Mutex::ScopedLock lock(data_->mutex_);
-+  return !data_->incoming_messages_.empty() &&
++  // If there is only the close message, the port is about to be closed.
++  return data_->incoming_messages_.size() > 1 &&
 +         data_->incoming_messages_.back()->IsCloseMessage();
 +}
 +
  void MessagePort::OnClose() {
    Debug(this, "MessagePort::OnClose()");
    if (data_) {
-@@ -1121,6 +1137,7 @@ void MessagePort::PostMessage(const FunctionCallbackInfo<Value>& args) {
+@@ -1121,6 +1138,7 @@ void MessagePort::PostMessage(const FunctionCallbackInfo<Value>& args) {
  void MessagePort::Start() {
    Debug(this, "Start receiving messages");
    receiving_messages_ = true;
