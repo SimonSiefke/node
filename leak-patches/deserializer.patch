@@ -1,17 +1,18 @@
 diff --git a/src/node_serdes.cc b/src/node_serdes.cc
-index 6a2f11e067a2..f9dc6cf7b503 100644
+index 6a2f11e067a2..e5d0ea46bf77 100644
 --- a/src/node_serdes.cc
 +++ b/src/node_serdes.cc
-@@ -9,6 +9,8 @@ namespace node {
+@@ -9,6 +9,9 @@ namespace node {
  
  using v8::Array;
  using v8::ArrayBuffer;
++using v8::ArrayBufferBase;
 +using v8::ArrayBufferView;
 +using v8::BackingStore;
  using v8::Context;
  using v8::Function;
  using v8::FunctionCallbackInfo;
-@@ -89,6 +91,8 @@ class DeserializerContext : public BaseObject,
+@@ -89,6 +92,8 @@ class DeserializerContext : public BaseObject,
    SET_SELF_SIZE(DeserializerContext)
  
   private:
@@ -20,7 +21,7 @@ index 6a2f11e067a2..f9dc6cf7b503 100644
    const uint8_t* data_;
    const size_t length_;
  
-@@ -290,10 +294,12 @@ void SerializerContext::WriteRawBytes(const FunctionCallbackInfo<Value>& args) {
+@@ -290,10 +295,12 @@ void SerializerContext::WriteRawBytes(const FunctionCallbackInfo<Value>& args) {
  DeserializerContext::DeserializerContext(Environment* env,
                                           Local<Object> wrap,
                                           Local<Value> buffer)
@@ -37,14 +38,14 @@ index 6a2f11e067a2..f9dc6cf7b503 100644
    object()->Set(env->context(), env->buffer_string(), buffer).Check();
  
    MakeWeak();
-@@ -339,7 +345,20 @@ void DeserializerContext::New(const FunctionCallbackInfo<Value>& args) {
+@@ -339,7 +346,20 @@ void DeserializerContext::New(const FunctionCallbackInfo<Value>& args) {
          env, "buffer must be a TypedArray or a DataView");
    }
  
 -  new DeserializerContext(env, args.This(), args[0]);
 +  Local<Value> buffer = args[0];
-+  Local<ArrayBuffer> input = buffer.As<ArrayBufferView>()->GetBuffer();
-+  if (input->IsResizableByUserJavaScript() && !input->IsSharedArrayBuffer()) {
++  Local<ArrayBufferBase> input = buffer.As<ArrayBufferView>()->GetBuffer();
++  if (input->IsResizableByUserJavaScript() && !input->IsShared()) {
 +    // The memory becomes inaccessible when the ArrayBuffer is made smaller, so
 +    // holding on to the backing store is not enough.
 +    Local<Object> copy;
