@@ -21,7 +21,6 @@ function test(event, start) {
   });
 
   // The session can be used again.
-  session.removeAllListeners();
   session.connect();
   let response;
   session.post('Runtime.evaluate', { expression: '1 + 1' }, (err, result) => {
@@ -66,12 +65,25 @@ console.log('message');
   const session = new Session();
   session.connect();
   Object.defineProperty(globalThis, 'binding', {
-    configurable: true,
     get: () => undefined,
     set: common.mustCall(() => session.disconnect()),
   });
-  session.post('Runtime.addBinding', { name: 'binding' },
-               common.expectsError({ code: 'ERR_INSPECTOR_CLOSED' }));
+  session.post('Runtime.addBinding', { name: 'binding' });
+  assert.throws(() => session.post('Runtime.enable'), {
+    code: 'ERR_INSPECTOR_NOT_CONNECTED',
+  });
+}
+
+// While post() creates the message
+{
+  const session = new Session();
+  session.connect();
+  session.post('Runtime.evaluate', {
+    get expression() { return session.disconnect(); },
+  });
+  assert.throws(() => session.post('Runtime.enable'), {
+    code: 'ERR_INSPECTOR_NOT_CONNECTED',
+  });
 }
 
 // In the callback of a command, the session is destroyed right away.
@@ -80,8 +92,11 @@ console.log('message');
   const first = new Session();
   const second = new Session();
   first.connect();
-  first.post('HeapProfiler.startSampling');
-  first.post('HeapProfiler.getSamplingProfile', common.mustCall(() => {
+  // A command that never responds doesn't change this.
+  first.post('Runtime.evaluate', {
+    expression: 'new Promise(() => {})', awaitPromise: true,
+  });
+  first.post('HeapProfiler.startSampling', common.mustCall(() => {
     first.disconnect();
     second.connect();
     second.post('HeapProfiler.startSampling');
