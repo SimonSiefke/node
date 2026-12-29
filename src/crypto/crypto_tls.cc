@@ -812,7 +812,7 @@ void TLSWrap::EncOut() {
   StreamWriteResult res = underlying_stream()->Write(bufs, count);
   if (res.err == UV_EBUSY) {
     // The underlying stream is a TLS socket that is busy with another write.
-    // OnStreamAfterWrite() is called when that write is done, so try again then.
+    // OnStreamAfterWrite() is called when that write is done. Try again then.
     Debug(this, "Underlying stream is busy, waiting for the other write");
     write_size_ = 0;
     return;
