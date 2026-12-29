@@ -1,5 +1,5 @@
 diff --git a/src/crypto/crypto_tls.cc b/src/crypto/crypto_tls.cc
-index 466fa8784082..fb7bc15e3e6b 100644
+index 466fa8784082..515181ce22d5 100644
 --- a/src/crypto/crypto_tls.cc
 +++ b/src/crypto/crypto_tls.cc
 @@ -810,6 +810,13 @@ void TLSWrap::EncOut() {
@@ -8,7 +8,7 @@ index 466fa8784082..fb7bc15e3e6b 100644
    StreamWriteResult res = underlying_stream()->Write(bufs, count);
 +  if (res.err == UV_EBUSY) {
 +    // The underlying stream is a TLS socket that is busy with another write.
-+    // OnStreamAfterWrite() is called when that write is done, so try again then.
++    // OnStreamAfterWrite() is called when that write is done. Try again then.
 +    Debug(this, "Underlying stream is busy, waiting for the other write");
 +    write_size_ = 0;
 +    return;
@@ -16,42 +16,23 @@ index 466fa8784082..fb7bc15e3e6b 100644
    if (res.err != 0) {
      InvokeQueued(res.err);
      return;
-@@ -839,12 +846,7 @@ void TLSWrap::OnStreamAfterWrite(WriteWrap* req_wrap, int status) {
-   }
+@@ -840,11 +847,15 @@ void TLSWrap::OnStreamAfterWrite(WriteWrap* req_wrap, int status) {
  
    if (current_empty_write_) {
--    Debug(this, "Had empty write");
--    BaseObjectPtr<AsyncWrap> current_empty_write =
--        std::move(current_empty_write_);
--    current_empty_write_.reset();
--    WriteWrap* finishing = WriteWrap::FromObject(current_empty_write);
--    finishing->Done(status);
-+    FinishEmptyWrite(status);
+     Debug(this, "Had empty write");
++    BaseObjectPtr<TLSWrap> strong_ref{this};
+     BaseObjectPtr<AsyncWrap> current_empty_write =
+         std::move(current_empty_write_);
+     current_empty_write_.reset();
+     WriteWrap* finishing = WriteWrap::FromObject(current_empty_write);
+     finishing->Done(status);
++
++    // Write the output that had to wait for this write, see EncOut().
++    if (status == 0 && ssl_ && BIO_pending(enc_out_) != 0) EncOut();
      return;
    }
  
-@@ -876,6 +878,20 @@ void TLSWrap::OnStreamAfterWrite(WriteWrap* req_wrap, int status) {
-   EncOut();
- }
- 
-+void TLSWrap::FinishEmptyWrite(int status) {
-+  if (!current_empty_write_) return;
-+  Debug(this, "Had empty write");
-+
-+  BaseObjectPtr<TLSWrap> strong_ref{this};
-+  BaseObjectPtr<AsyncWrap> current_empty_write =
-+      std::move(current_empty_write_);
-+  current_empty_write_.reset();
-+  WriteWrap::FromObject(current_empty_write)->Done(status);
-+
-+  // Write the output that had to wait for this write, see EncOut().
-+  if (status == 0 && ssl_ && BIO_pending(enc_out_) != 0) EncOut();
-+}
-+
- void TLSWrap::ClearOut() {
-   Debug(this, "Trying to read cleartext output");
- 
-@@ -1185,7 +1201,7 @@ int TLSWrap::DoWrite(WriteWrap* w,
+@@ -1185,7 +1196,7 @@ int TLSWrap::DoWrite(WriteWrap* w,
    // defer reentrant write calls:
    if (in_ssl_library_call()) {
      Debug(this, "Deferring write issued from the SSL library's stack");
@@ -60,9 +41,15 @@ index 466fa8784082..fb7bc15e3e6b 100644
      current_write_.reset(w->GetAsyncWrap());
  
      if (length > 0) {
-@@ -1227,22 +1243,26 @@ int TLSWrap::DoWrite(WriteWrap* w,
+@@ -1225,13 +1236,18 @@ int TLSWrap::DoWrite(WriteWrap* w,
+     // data once that JS returns. Reading here would hand the next record to
+     // the listener while it is still processing the current one.
      if (cycle_depth_ == 0) ClearOut();
-     if (BIO_pending(enc_out_) == 0) {
+-    if (BIO_pending(enc_out_) == 0) {
++    // OnStreamAfterWrite() isn't for this write while the underlying stream has
++    // writes from before it was wrapped. Then handle it like other writes.
++    if (BIO_pending(enc_out_) == 0 &&
++        !flags_.has_active_write_issued_by_prev_listener) {
        Debug(this, "No pending encrypted output, writing to underlying stream");
 -      CHECK(!current_empty_write_);
 +      if (current_empty_write_) return UV_EBUSY;
@@ -74,11 +61,8 @@ index 466fa8784082..fb7bc15e3e6b 100644
 +        // write, because there is nothing to send.
          BaseObjectPtr<TLSWrap> strong_ref{this};
          env()->SetImmediate([this, strong_ref](Environment* env) {
--          OnStreamAfterWrite(WriteWrap::FromObject(current_empty_write_), 0);
-+          FinishEmptyWrite(0);
-         });
-       }
-       return 0;
+           OnStreamAfterWrite(WriteWrap::FromObject(current_empty_write_), 0);
+@@ -1241,8 +1257,10 @@ int TLSWrap::DoWrite(WriteWrap* w,
      }
    }
  
@@ -91,7 +75,7 @@ index 466fa8784082..fb7bc15e3e6b 100644
    current_write_.reset(w->GetAsyncWrap());
  
    // Write encrypted data to underlying stream and call Done().
-@@ -1381,7 +1401,8 @@ int TLSWrap::DoShutdown(ShutdownWrap* req_wrap) {
+@@ -1381,7 +1399,8 @@ int TLSWrap::DoShutdown(ShutdownWrap* req_wrap) {
    // defer if required:
    if (in_ssl_library_call()) {
      Debug(this, "Deferring shutdown issued from the SSL library's stack");
@@ -101,17 +85,3 @@ index 466fa8784082..fb7bc15e3e6b 100644
      pending_shutdown_.reset(req_wrap->GetAsyncWrap());
      flags_.shutdown = true;
      ScheduleDeferredCycle();
-diff --git a/src/crypto/crypto_tls.h b/src/crypto/crypto_tls.h
-index a45eac6e9b6b..82c0b6983599 100644
---- a/src/crypto/crypto_tls.h
-+++ b/src/crypto/crypto_tls.h
-@@ -212,6 +212,9 @@ class TLSWrap : public AsyncWrap,
-   // Call Done() on outstanding WriteWrap request.
-   void InvokeQueued(int status, const char* error_str = nullptr);
- 
-+  // Call Done() on an outstanding write without data.
-+  void FinishEmptyWrite(int status);
-+
-   // Drive the SSL state machine by attempting to SSL_read() and SSL_write() to
-   // it. Transparent handshakes mean SSL_read() might trigger I/O on the
-   // underlying stream even if there is no clear text to read or write.
