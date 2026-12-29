@@ -1,5 +1,5 @@
 diff --git a/src/crypto/crypto_tls.cc b/src/crypto/crypto_tls.cc
-index 466fa8784082..515181ce22d5 100644
+index 466fa8784082..8624ad3d3f3b 100644
 --- a/src/crypto/crypto_tls.cc
 +++ b/src/crypto/crypto_tls.cc
 @@ -810,6 +810,13 @@ void TLSWrap::EncOut() {
@@ -41,7 +41,7 @@ index 466fa8784082..515181ce22d5 100644
      current_write_.reset(w->GetAsyncWrap());
  
      if (length > 0) {
-@@ -1225,13 +1236,18 @@ int TLSWrap::DoWrite(WriteWrap* w,
+@@ -1225,15 +1236,24 @@ int TLSWrap::DoWrite(WriteWrap* w,
      // data once that JS returns. Reading here would hand the next record to
      // the listener while it is still processing the current one.
      if (cycle_depth_ == 0) ClearOut();
@@ -57,12 +57,19 @@ index 466fa8784082..515181ce22d5 100644
        StreamWriteResult res =
            underlying_stream()->Write(bufs, count, send_handle);
        if (!res.async) {
-+        // This is also fine if the underlying stream is busy with another
-+        // write, because there is nothing to send.
++        // If the underlying stream is busy, the end of its other write can
++        // finish this one first. Then OnStreamAfterWrite() must not be called,
++        // because it would be for the next write, which isn't done yet.
++        BaseObjectPtr<AsyncWrap> refused;
++        if (res.err == UV_EBUSY) refused = current_empty_write_;
          BaseObjectPtr<TLSWrap> strong_ref{this};
-         env()->SetImmediate([this, strong_ref](Environment* env) {
+-        env()->SetImmediate([this, strong_ref](Environment* env) {
++        env()->SetImmediate([this, strong_ref, refused](Environment* env) {
++          if (refused && current_empty_write_ != refused) return;
            OnStreamAfterWrite(WriteWrap::FromObject(current_empty_write_), 0);
-@@ -1241,8 +1257,10 @@ int TLSWrap::DoWrite(WriteWrap* w,
+         });
+       }
+@@ -1241,8 +1261,10 @@ int TLSWrap::DoWrite(WriteWrap* w,
      }
    }
  
@@ -75,7 +82,7 @@ index 466fa8784082..515181ce22d5 100644
    current_write_.reset(w->GetAsyncWrap());
  
    // Write encrypted data to underlying stream and call Done().
-@@ -1381,7 +1399,8 @@ int TLSWrap::DoShutdown(ShutdownWrap* req_wrap) {
+@@ -1381,7 +1403,8 @@ int TLSWrap::DoShutdown(ShutdownWrap* req_wrap) {
    // defer if required:
    if (in_ssl_library_call()) {
      Debug(this, "Deferring shutdown issued from the SSL library's stack");
