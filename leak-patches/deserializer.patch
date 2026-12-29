@@ -1,0 +1,63 @@
+diff --git a/src/node_serdes.cc b/src/node_serdes.cc
+index 6a2f11e067a2..78f1ebb1d2df 100644
+--- a/src/node_serdes.cc
++++ b/src/node_serdes.cc
+@@ -9,6 +9,8 @@ namespace node {
+ 
+ using v8::Array;
+ using v8::ArrayBuffer;
++using v8::ArrayBufferView;
++using v8::BackingStore;
+ using v8::Context;
+ using v8::Function;
+ using v8::FunctionCallbackInfo;
+@@ -89,6 +91,8 @@ class DeserializerContext : public BaseObject,
+   SET_SELF_SIZE(DeserializerContext)
+ 
+  private:
++  // Keeps the memory that is read by deserializer_ alive.
++  const std::shared_ptr<BackingStore> backing_store_;
+   const uint8_t* data_;
+   const size_t length_;
+ 
+@@ -290,10 +294,12 @@ void SerializerContext::WriteRawBytes(const FunctionCallbackInfo<Value>& args) {
+ DeserializerContext::DeserializerContext(Environment* env,
+                                          Local<Object> wrap,
+                                          Local<Value> buffer)
+-  : BaseObject(env, wrap),
+-    data_(reinterpret_cast<const uint8_t*>(Buffer::Data(buffer))),
+-    length_(Buffer::Length(buffer)),
+-    deserializer_(env->isolate(), data_, length_, this) {
++    : BaseObject(env, wrap),
++      backing_store_(
++          buffer.As<ArrayBufferView>()->GetBuffer()->GetBackingStore()),
++      data_(reinterpret_cast<const uint8_t*>(Buffer::Data(buffer))),
++      length_(Buffer::Length(buffer)),
++      deserializer_(env->isolate(), data_, length_, this) {
+   object()->Set(env->context(), env->buffer_string(), buffer).Check();
+ 
+   MakeWeak();
+@@ -339,7 +345,22 @@ void DeserializerContext::New(const FunctionCallbackInfo<Value>& args) {
+         env, "buffer must be a TypedArray or a DataView");
+   }
+ 
+-  new DeserializerContext(env, args.This(), args[0]);
++  Local<Value> buffer = args[0];
++  if (buffer.As<ArrayBufferView>()
++          ->GetBuffer()
++          ->IsResizableByUserJavaScript()) {
++    // The memory of a resizable ArrayBuffer becomes inaccessible when it is
++    // made smaller, so holding on to the backing store is not enough. A
++    // growable SharedArrayBuffer can't shrink, but is treated the same way.
++    Local<Object> copy;
++    if (!Buffer::Copy(env, Buffer::Data(buffer), Buffer::Length(buffer))
++             .ToLocal(&copy)) {
++      return;
++    }
++    buffer = copy;
++  }
++
++  new DeserializerContext(env, args.This(), buffer);
+ }
+ 
+ void DeserializerContext::ReadHeader(const FunctionCallbackInfo<Value>& args) {
