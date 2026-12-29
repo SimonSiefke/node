@@ -1422,8 +1422,23 @@ int Http2Session::OnStreamClose(nghttp2_session* handle,
   BaseObjectPtr<Http2Stream> stream = session->FindStream(id);
   // Intentionally ignore the callback if the stream does not exist or has
   // already been destroyed
-  if (!stream || stream->is_destroyed())
+  if (!stream || stream->is_destroyed()) {
+    // This can be a canceled request that nghttp2 has removed from its queue.
+    // Reading can be stopped and a graceful close can be waiting because of it.
+    // Check that in the next turn, because nghttp2 is still running here.
+    if (session->IsGracefulCloseInitiated()) {
+      env->SetImmediate([strong_ref = BaseObjectPtr<Http2Session>(session)](
+                            Environment* env) {
+        // If there is a write, this is checked when it has finished.
+        if (strong_ref->is_destroyed() || strong_ref->is_write_in_progress()) {
+          return;
+        }
+        strong_ref->MaybeStartReading();
+        strong_ref->MaybeNotifyGracefulCloseComplete();
+      });
+    }
     return 0;
+  }
 
   stream->Close(code);
 
@@ -2848,6 +2863,22 @@ void Http2Stream::FlushRstStream() {
       NGHTTP2_FLAG_NONE,
       id_,
       code_), 0);
+
+  // If the request of a client stream has not been sent yet, for example
+  // because the maximum number of concurrent streams is reached, nghttp2 only
+  // marks it as canceled. It reports the stream as closed when the request
+  // would have been sent, which may never happen, so report it here.
+  if (session_->type() != NGHTTP2_SESSION_CLIENT || is_destroyed() ||
+      is_closed() || stream() != nullptr) {
+    return;
+  }
+  BaseObjectPtr<Http2Stream> strong_ref{this};
+  env()->SetImmediate([strong_ref](Environment* env) {
+    Http2Session* session = strong_ref->session();
+    if (session == nullptr || strong_ref->is_closed()) return;
+    Http2Session::OnStreamClose(
+        session->session(), strong_ref->id(), strong_ref->code(), session);
+  });
 }
 
 
