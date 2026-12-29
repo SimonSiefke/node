@@ -505,6 +505,14 @@ using HeapSnapshotPointer =
 
 BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
     Environment* env, HeapSnapshotPointer&& snapshot);
+
+// The JSON representation of a heap snapshot, in chunks. A v8::HeapSnapshot
+// belongs to its isolate and must not be used by other threads or after the
+// isolate was disposed. This can be passed to another thread instead.
+using SerializedHeapSnapshot = std::vector<std::string>;
+SerializedHeapSnapshot SerializeHeapSnapshot(HeapSnapshotPointer&& snapshot);
+BaseObjectPtr<AsyncWrap> CreateHeapSnapshotStream(
+    Environment* env, SerializedHeapSnapshot&& snapshot);
 }  // namespace heap
 
 node_module napi_module_to_node_module(const napi_module* mod);
