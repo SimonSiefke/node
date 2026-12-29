@@ -1,5 +1,5 @@
 diff --git a/src/node_serdes.cc b/src/node_serdes.cc
-index 6a2f11e067a2..78f1ebb1d2df 100644
+index 6a2f11e067a2..f9dc6cf7b503 100644
 --- a/src/node_serdes.cc
 +++ b/src/node_serdes.cc
 @@ -9,6 +9,8 @@ namespace node {
@@ -37,18 +37,16 @@ index 6a2f11e067a2..78f1ebb1d2df 100644
    object()->Set(env->context(), env->buffer_string(), buffer).Check();
  
    MakeWeak();
-@@ -339,7 +345,22 @@ void DeserializerContext::New(const FunctionCallbackInfo<Value>& args) {
+@@ -339,7 +345,20 @@ void DeserializerContext::New(const FunctionCallbackInfo<Value>& args) {
          env, "buffer must be a TypedArray or a DataView");
    }
  
 -  new DeserializerContext(env, args.This(), args[0]);
 +  Local<Value> buffer = args[0];
-+  if (buffer.As<ArrayBufferView>()
-+          ->GetBuffer()
-+          ->IsResizableByUserJavaScript()) {
-+    // The memory of a resizable ArrayBuffer becomes inaccessible when it is
-+    // made smaller, so holding on to the backing store is not enough. A
-+    // growable SharedArrayBuffer can't shrink, but is treated the same way.
++  Local<ArrayBuffer> input = buffer.As<ArrayBufferView>()->GetBuffer();
++  if (input->IsResizableByUserJavaScript() && !input->IsSharedArrayBuffer()) {
++    // The memory becomes inaccessible when the ArrayBuffer is made smaller, so
++    // holding on to the backing store is not enough.
 +    Local<Object> copy;
 +    if (!Buffer::Copy(env, Buffer::Data(buffer), Buffer::Length(buffer))
 +             .ToLocal(&copy)) {
