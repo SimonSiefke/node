@@ -4,6 +4,7 @@ const common = require('../common');
 if (!common.hasCrypto) common.skip('missing crypto');
 
 const assert = require('assert');
+const Countdown = require('../common/countdown');
 const fixtures = require('../common/fixtures');
 const tls = require('tls');
 
@@ -16,22 +17,30 @@ const options = {
 };
 
 const server = tls.createServer(options, common.mustCall((outer) => {
-  // The ClientHello of the inner socket has already arrived.
   const inner = new tls.TLSSocket(outer, { ...options, isServer: true });
   inner.write('', common.mustSucceed());
-  inner.end('ok');
-}));
+  // Don't write anything else before the handshake is done, because that would
+  // also send the output that has to wait for the empty write.
+  inner.on('data', common.mustCall((data) => inner.end(data)));
+}, 2));
+
+const countdown = new Countdown(2, () => server.close());
 
 server.listen(0, common.mustCall(() => {
-  const outer = tls.connect({
-    port: server.address().port,
-    rejectUnauthorized: false,
-  }, common.mustCall(() => {
-    outer.write('');
-    const inner = tls.connect({ socket: outer, rejectUnauthorized: false });
-    inner.on('data', common.mustCall((data) => {
-      assert.strictEqual(data.toString(), 'ok');
+  // Without an empty write on the client, the ClientHello of the inner socket
+  // has already arrived when the server does its empty write.
+  for (const emptyWrite of [false, true]) {
+    const outer = tls.connect({
+      port: server.address().port,
+      rejectUnauthorized: false,
+    }, common.mustCall(() => {
+      if (emptyWrite) outer.write('');
+      const inner = tls.connect({ socket: outer, rejectUnauthorized: false });
+      inner.write('ok');
+      inner.on('data', common.mustCall((data) => {
+        assert.strictEqual(data.toString(), 'ok');
+      }));
+      inner.on('close', common.mustCall(() => countdown.dec()));
     }));
-    inner.on('close', common.mustCall(() => server.close()));
-  }));
+  }
 }));

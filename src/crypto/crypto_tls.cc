@@ -846,7 +846,16 @@ void TLSWrap::OnStreamAfterWrite(WriteWrap* req_wrap, int status) {
   }
 
   if (current_empty_write_) {
-    FinishEmptyWrite(status);
+    Debug(this, "Had empty write");
+    BaseObjectPtr<TLSWrap> strong_ref{this};
+    BaseObjectPtr<AsyncWrap> current_empty_write =
+        std::move(current_empty_write_);
+    current_empty_write_.reset();
+    WriteWrap* finishing = WriteWrap::FromObject(current_empty_write);
+    finishing->Done(status);
+
+    // Write the output that had to wait for this write, see EncOut().
+    if (status == 0 && ssl_ && BIO_pending(enc_out_) != 0) EncOut();
     return;
   }
 
@@ -876,20 +885,6 @@ void TLSWrap::OnStreamAfterWrite(WriteWrap* req_wrap, int status) {
   // Try writing more data
   write_size_ = 0;
   EncOut();
-}
-
-void TLSWrap::FinishEmptyWrite(int status) {
-  if (!current_empty_write_) return;
-  Debug(this, "Had empty write");
-
-  BaseObjectPtr<TLSWrap> strong_ref{this};
-  BaseObjectPtr<AsyncWrap> current_empty_write =
-      std::move(current_empty_write_);
-  current_empty_write_.reset();
-  WriteWrap::FromObject(current_empty_write)->Done(status);
-
-  // Write the output that had to wait for this write, see EncOut().
-  if (status == 0 && ssl_ && BIO_pending(enc_out_) != 0) EncOut();
 }
 
 void TLSWrap::ClearOut() {
@@ -1241,7 +1236,10 @@ int TLSWrap::DoWrite(WriteWrap* w,
     // data once that JS returns. Reading here would hand the next record to
     // the listener while it is still processing the current one.
     if (cycle_depth_ == 0) ClearOut();
-    if (BIO_pending(enc_out_) == 0) {
+    // OnStreamAfterWrite() isn't for this write while the underlying stream has
+    // writes from before it was wrapped. Then handle it like other writes.
+    if (BIO_pending(enc_out_) == 0 &&
+        !flags_.has_active_write_issued_by_prev_listener) {
       Debug(this, "No pending encrypted output, writing to underlying stream");
       if (current_empty_write_) return UV_EBUSY;
       current_empty_write_.reset(w->GetAsyncWrap());
@@ -1252,7 +1250,7 @@ int TLSWrap::DoWrite(WriteWrap* w,
         // write, because there is nothing to send.
         BaseObjectPtr<TLSWrap> strong_ref{this};
         env()->SetImmediate([this, strong_ref](Environment* env) {
-          FinishEmptyWrite(0);
+          OnStreamAfterWrite(WriteWrap::FromObject(current_empty_write_), 0);
         });
       }
       return 0;
