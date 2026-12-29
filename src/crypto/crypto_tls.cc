@@ -1236,20 +1236,24 @@ int TLSWrap::DoWrite(WriteWrap* w,
     // data once that JS returns. Reading here would hand the next record to
     // the listener while it is still processing the current one.
     if (cycle_depth_ == 0) ClearOut();
-    // OnStreamAfterWrite() isn't for this write while the underlying stream has
-    // writes from before it was wrapped. Then handle it like other writes.
-    if (BIO_pending(enc_out_) == 0 &&
-        !flags_.has_active_write_issued_by_prev_listener) {
+    if (BIO_pending(enc_out_) == 0) {
       Debug(this, "No pending encrypted output, writing to underlying stream");
       if (current_empty_write_) return UV_EBUSY;
       current_empty_write_.reset(w->GetAsyncWrap());
+      // The underlying stream still has writes from before it was wrapped.
+      // WritesIssuedByPrevListenerDone() finishes this one after them.
+      if (flags_.has_active_write_issued_by_prev_listener) return 0;
       StreamWriteResult res =
           underlying_stream()->Write(bufs, count, send_handle);
       if (!res.async) {
-        // This is also fine if the underlying stream is busy with another
-        // write, because there is nothing to send.
+        // If the underlying stream is busy, the end of its other write can
+        // finish this one first. Then OnStreamAfterWrite() must not be called,
+        // because it would be for the next write, which isn't done yet.
+        BaseObjectPtr<AsyncWrap> refused;
+        if (res.err == UV_EBUSY) refused = current_empty_write_;
         BaseObjectPtr<TLSWrap> strong_ref{this};
-        env()->SetImmediate([this, strong_ref](Environment* env) {
+        env()->SetImmediate([this, strong_ref, refused](Environment* env) {
+          if (refused && current_empty_write_ != refused) return;
           OnStreamAfterWrite(WriteWrap::FromObject(current_empty_write_), 0);
         });
       }
@@ -1554,6 +1558,12 @@ void TLSWrap::Destroy() {
 
   // And destroy
   InvokeQueued(UV_ECANCELED, "Canceled because of SSL destruction");
+
+  // An empty write that still waits for the writes of the previous listener.
+  if (flags_.has_active_write_issued_by_prev_listener && current_empty_write_) {
+    BaseObjectPtr<AsyncWrap> pending = std::move(current_empty_write_);
+    WriteWrap::FromObject(pending)->Done(UV_ECANCELED);
+  }
 
   // A shutdown held back off the SSL library's stack will never be replayed
   // now, so complete it here rather than leaving the stream waiting on it.
@@ -2488,6 +2498,9 @@ void TLSWrap::WritesIssuedByPrevListenerDone(
 
   Debug(w, "WritesIssuedByPrevListenerDone is called");
   w->flags_.has_active_write_issued_by_prev_listener = false;
+  if (w->current_empty_write_) {
+    w->OnStreamAfterWrite(WriteWrap::FromObject(w->current_empty_write_), 0);
+  }
   w->EncOut();  // resume all of our restrained writes
 }
 
