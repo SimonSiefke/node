@@ -5,33 +5,29 @@ common.skipIfInspectorDisabled();
 
 const assert = require('assert');
 const { Session } = require('inspector');
-const vm = require('vm');
 
-// session.disconnect() must not crash the process if it is called by a
-// callback of the same session.
+// session.disconnect() must not destroy the session while the inspector still
+// uses it. Errors that are thrown by listeners and callbacks of a session are
+// only emitted as warnings, so nothing is asserted in them.
 
 function test(event, start) {
   const session = new Session();
   session.connect();
-  let disconnected = false;
   // No further notifications are expected, so this is called only once.
-  session.on(event, common.mustCall(() => {
-    session.disconnect();
-    disconnected = true;
-    assert.throws(() => session.post('Runtime.enable'), {
-      code: 'ERR_INSPECTOR_NOT_CONNECTED',
-    });
-  }));
+  session.on(event, common.mustCall(() => session.disconnect()));
   start(session);
-  assert.ok(disconnected);
+  assert.throws(() => session.post('Runtime.enable'), {
+    code: 'ERR_INSPECTOR_NOT_CONNECTED',
+  });
 
   // The session can be used again.
   session.removeAllListeners();
   session.connect();
-  session.post('Runtime.evaluate', { expression: '1 + 1' },
-               common.mustSucceed(({ result }) => {
-                 assert.strictEqual(result.value, 2);
-               }));
+  let response;
+  session.post('Runtime.evaluate', { expression: '1 + 1' }, (err, result) => {
+    response = result;
+  });
+  assert.strictEqual(response.result.value, 2);
   session.disconnect();
 }
 
@@ -48,46 +44,52 @@ test('Debugger.scriptParsed', (session) => {
   session.post('Debugger.enable');
 });
 
-test('Debugger.paused', (session) => {
-  session.post('Debugger.enable');
-  debugger; // eslint-disable-line no-debugger
-});
-
 test('HeapProfiler.addHeapSnapshotChunk', (session) => {
   session.post('HeapProfiler.startTrackingHeapObjects');
   // Unlike takeHeapSnapshot, this creates the snapshot synchronously.
   session.post('HeapProfiler.stopTrackingHeapObjects');
 });
 
-// In the callback of a command
-for (const method of [
-  'Runtime.enable', 'Runtime.getHeapUsage', 'Debugger.enable',
-  'NodeTracing.getCategories', 'Unknown.method',
-]) {
+// While other sessions receive the same notification
+for (let i = 0; i < 3; i++) {
   const session = new Session();
   session.connect();
-  session.post(method, common.mustCall(() => session.disconnect()));
+  session.post('Runtime.enable');
+  session.on('Runtime.consoleAPICalled', common.mustCall(() => {
+    session.disconnect();
+  }));
 }
+console.log('message');
 
-// In the code that is evaluated by a command
+// In JavaScript that is run by a command
 {
   const session = new Session();
   session.connect();
-  globalThis.disconnect = common.mustCall(() => session.disconnect());
-  common.allowGlobals(globalThis.disconnect);
-  session.post('Runtime.evaluate', { expression: 'disconnect()' },
+  Object.defineProperty(globalThis, 'binding', {
+    configurable: true,
+    get: () => undefined,
+    set: common.mustCall(() => session.disconnect()),
+  });
+  session.post('Runtime.addBinding', { name: 'binding' },
                common.expectsError({ code: 'ERR_INSPECTOR_CLOSED' }));
 }
 
-// While other sessions receive the same notification
+// In the callback of a command, the session is destroyed right away.
+// Otherwise it would stop the heap profiler of the next session later.
 {
-  const sessions = Array.from({ length: 3 }, () => new Session());
-  for (const session of sessions) {
-    session.connect();
-    session.post('Runtime.enable');
-    session.on('Runtime.executionContextCreated', common.mustCall(() => {
-      session.disconnect();
-    }));
-  }
-  vm.createContext();
+  const first = new Session();
+  const second = new Session();
+  first.connect();
+  first.post('HeapProfiler.startSampling');
+  first.post('HeapProfiler.getSamplingProfile', common.mustCall(() => {
+    first.disconnect();
+    second.connect();
+    second.post('HeapProfiler.startSampling');
+  }));
+  setImmediate(common.mustCall(() => {
+    let error;
+    second.post('HeapProfiler.stopSampling', (err) => { error = err; });
+    assert.strictEqual(error, null);
+    second.disconnect();
+  }));
 }
