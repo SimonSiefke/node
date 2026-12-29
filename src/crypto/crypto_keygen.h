@@ -138,6 +138,8 @@ class KeyGenJob final : public CryptoJob<KeyGenTraits> {
       if (encoded.ToLocal(result)) {
         *err = Undefined(env->isolate());
       } else {
+        if (CryptoJob<KeyGenTraits>::IsTerminating(env, try_catch))
+          return v8::Nothing<void>();
         CHECK(try_catch.HasCaught());
         CHECK(try_catch.CanContinue());
         *result = Undefined(env->isolate());
