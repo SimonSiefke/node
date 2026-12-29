@@ -74,16 +74,24 @@ console.log('message');
   });
 }
 
-// While post() creates the message
+// While post() creates the message. The command must not run, neither in the old
+// nor in the new connection.
 {
   const session = new Session();
   session.connect();
+  session.post('Runtime.enable');
+  session.on('Runtime.consoleAPICalled', common.mustCall(() => {
+    session.disconnect();
+    session.connect();
+  }));
   session.post('Runtime.evaluate', {
-    get expression() { return session.disconnect(); },
+    get expression() {
+      console.log('message');
+      return 'globalThis.evaluated = true';
+    },
   });
-  assert.throws(() => session.post('Runtime.enable'), {
-    code: 'ERR_INSPECTOR_NOT_CONNECTED',
-  });
+  assert.strictEqual(globalThis.evaluated, undefined);
+  session.disconnect();
 }
 
 // In the callback of a command, the session is destroyed right away.
