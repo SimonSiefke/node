@@ -310,6 +310,10 @@ class MessagePort : public HandleWrap {
       MessageProcessingMode mode,
       v8::Local<v8::Value>* port_list = nullptr);
 
+  // Whether the other side is closed, but there are messages left that nobody
+  // is receiving. The port is only closed after they have been received.
+  bool IsAbandoned() const;
+
   std::unique_ptr<MessagePortData> data_ = nullptr;
   bool receiving_messages_ = false;
   uv_async_t async_;
