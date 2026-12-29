@@ -810,6 +810,13 @@ void TLSWrap::EncOut() {
 
   Debug(this, "Writing %zu buffers to the underlying stream", count);
   StreamWriteResult res = underlying_stream()->Write(bufs, count);
+  if (res.err == UV_EBUSY) {
+    // The underlying stream is a TLS socket that is busy with another write.
+    // OnStreamAfterWrite() is called when that write is done, so try again then.
+    Debug(this, "Underlying stream is busy, waiting for the other write");
+    write_size_ = 0;
+    return;
+  }
   if (res.err != 0) {
     InvokeQueued(res.err);
     return;
@@ -839,12 +846,7 @@ void TLSWrap::OnStreamAfterWrite(WriteWrap* req_wrap, int status) {
   }
 
   if (current_empty_write_) {
-    Debug(this, "Had empty write");
-    BaseObjectPtr<AsyncWrap> current_empty_write =
-        std::move(current_empty_write_);
-    current_empty_write_.reset();
-    WriteWrap* finishing = WriteWrap::FromObject(current_empty_write);
-    finishing->Done(status);
+    FinishEmptyWrite(status);
     return;
   }
 
@@ -874,6 +876,20 @@ void TLSWrap::OnStreamAfterWrite(WriteWrap* req_wrap, int status) {
   // Try writing more data
   write_size_ = 0;
   EncOut();
+}
+
+void TLSWrap::FinishEmptyWrite(int status) {
+  if (!current_empty_write_) return;
+  Debug(this, "Had empty write");
+
+  BaseObjectPtr<TLSWrap> strong_ref{this};
+  BaseObjectPtr<AsyncWrap> current_empty_write =
+      std::move(current_empty_write_);
+  current_empty_write_.reset();
+  WriteWrap::FromObject(current_empty_write)->Done(status);
+
+  // Write the output that had to wait for this write, see EncOut().
+  if (status == 0 && ssl_ && BIO_pending(enc_out_) != 0) EncOut();
 }
 
 void TLSWrap::ClearOut() {
@@ -1232,9 +1248,11 @@ int TLSWrap::DoWrite(WriteWrap* w,
       StreamWriteResult res =
           underlying_stream()->Write(bufs, count, send_handle);
       if (!res.async) {
+        // This is also fine if the underlying stream is busy with another
+        // write, because there is nothing to send.
         BaseObjectPtr<TLSWrap> strong_ref{this};
         env()->SetImmediate([this, strong_ref](Environment* env) {
-          OnStreamAfterWrite(WriteWrap::FromObject(current_empty_write_), 0);
+          FinishEmptyWrite(0);
         });
       }
       return 0;
@@ -1383,7 +1401,8 @@ int TLSWrap::DoShutdown(ShutdownWrap* req_wrap) {
   // defer if required:
   if (in_ssl_library_call()) {
     Debug(this, "Deferring shutdown issued from the SSL library's stack");
-    CHECK(!pending_shutdown_);
+    // The same result as for a second uv_shutdown().
+    if (pending_shutdown_) return UV_ENOTCONN;
     pending_shutdown_.reset(req_wrap->GetAsyncWrap());
     flags_.shutdown = true;
     ScheduleDeferredCycle();

@@ -212,6 +212,9 @@ class TLSWrap : public AsyncWrap,
   // Call Done() on outstanding WriteWrap request.
   void InvokeQueued(int status, const char* error_str = nullptr);
 
+  // Call Done() on an outstanding write without data.
+  void FinishEmptyWrite(int status);
+
   // Drive the SSL state machine by attempting to SSL_read() and SSL_write() to
   // it. Transparent handshakes mean SSL_read() might trigger I/O on the
   // underlying stream even if there is no clear text to read or write.
