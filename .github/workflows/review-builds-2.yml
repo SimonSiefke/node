@@ -8,8 +8,8 @@ on:
     branches: [ci/review-builds-2]
 
 env:
-  FIXES: worker-start
-  SNAPSHOT_FIXES: worker-start
+  FIXES: permission-drop
+  SNAPSHOT_FIXES: ""
   MODULES_PATH: /tmp/node-builtin-modules-path/xxxxxxxxxxxxxxxxxxxx
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'

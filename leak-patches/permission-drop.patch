@@ -20,7 +20,7 @@ index d4822598e17b..8647b903446d 100644
  
   private:
 diff --git a/src/inspector_agent.cc b/src/inspector_agent.cc
-index 33721278b39a..7b522641b892 100644
+index 33721278b39a..28a8860477f6 100644
 --- a/src/inspector_agent.cc
 +++ b/src/inspector_agent.cc
 @@ -951,7 +951,8 @@ bool Agent::Start(const std::string& path,
@@ -38,12 +38,12 @@ index 33721278b39a..7b522641b892 100644
  }
  
 +bool Agent::HasPermission() const {
-+  permission::Permission* permission = parent_env_->permission();
++  auto* permissions = parent_env_->permission();
 +  // V8 may not allow JavaScript here, so check without publishing to the
 +  // diagnostics channel.
-+  return permission->warning_only() ||
-+         permission->is_granted_quiet(parent_env_,
-+                                      permission::PermissionScope::kInspector);
++  return permissions->warning_only() ||
++         permissions->is_granted_quiet(
++             parent_env_, permission::PermissionScope::kInspector);
 +}
 +
 +void Agent::StartRequestedIoThread() {
