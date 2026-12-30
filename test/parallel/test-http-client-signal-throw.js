@@ -19,6 +19,8 @@ for (const [options, error] of [
   [{ method: 'a b' }, { code: 'ERR_INVALID_HTTP_TOKEN' }],
   [{ headers: { 'a b': '1' } }, { code: 'ERR_INVALID_HTTP_TOKEN' }],
   [{ maxHeaderSize: 'a' }, { code: 'ERR_INVALID_ARG_TYPE' }],
+  // This option is validated last.
+  [{ uniqueHeaders: [1] }, { name: 'TypeError' }],
   [{ agent: createAgent(() => { throw new Error('failed'); }) }, { message: 'failed' }],
 ]) {
   assert.throws(() => http.request({ host: '127.0.0.1', ...options, signal }), error);
