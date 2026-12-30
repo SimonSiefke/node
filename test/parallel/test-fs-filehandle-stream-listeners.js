@@ -1,3 +1,4 @@
+// Flags: --experimental-stream-iter
 'use strict';
 
 const common = require('../common');
@@ -58,6 +59,16 @@ async function flushFinishedStream() {
   await handle.close();
 }
 
+async function closeFlushedStreamSync() {
+  const handle = await open(path, 'r+');
+  const writer = handle.createWriteStream({ autoClose: false, flush: true });
+  writer.end('abc');
+  await once(writer, 'finish');
+  // This closes the handle synchronously, so the stream can't flush anymore.
+  handle.writer({ autoClose: true }).endSync();
+  assert.strictEqual(handle.fd, -1);
+}
+
 async function closeHandleOnEnd() {
   const handle = await open(path, 'r+');
   const reader = handle.createReadStream({ autoClose: false });
@@ -105,6 +116,7 @@ reuseHandle()
   .then(closeAutomatically)
   .then(destroyFinishedStream)
   .then(flushFinishedStream)
+  .then(closeFlushedStreamSync)
   .then(closeHandleOnEnd)
   .then(closeHandleDuringRead)
   .then(closeHandleInClose)
