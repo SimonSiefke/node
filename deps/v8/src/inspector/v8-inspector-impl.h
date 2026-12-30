@@ -139,6 +139,7 @@ class V8InspectorImpl : public V8Inspector {
   void discardInspectedContext(int contextGroupId, int contextId);
   void disconnect(V8InspectorSessionImpl*);
   V8InspectorSessionImpl* sessionById(int contextGroupId, int sessionId);
+  // Doesn't return contexts that were already garbage collected.
   std::shared_ptr<InspectedContext> getContext(int groupId,
                                                int contextId) const;
   std::shared_ptr<InspectedContext> getContext(int contextId) const;
@@ -173,6 +174,8 @@ class V8InspectorImpl : public V8Inspector {
   };
 
  private:
+  std::shared_ptr<InspectedContext> findContextIncludingCollected(
+      int groupId, int contextId) const;
   V8InspectorSessionImpl* connectImpl(int contextGroupId,
                                       V8Inspector::ManagedChannel*,
                                       StringView state, ClientTrustLevel,
