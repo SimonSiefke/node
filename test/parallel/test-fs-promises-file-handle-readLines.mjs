@@ -55,6 +55,20 @@ for (const lines of [3, 5000]) {
   assert.strictEqual(file.fd, -1);
 }
 
+// The file is also closed if a listener of the interface throws.
+{
+  const file = await open(filePath);
+  const closed = once(file, 'close');
+  const rl = file.readLines();
+  const error = new Error('close');
+  rl.on('close', () => { throw error; });
+  await assert.rejects(async () => {
+    // eslint-disable-next-line no-unused-vars
+    for await (const line of rl) break;
+  }, error);
+  await closed;
+}
+
 // The file stays open if `autoClose` is false.
 {
   const file = await open(filePath);

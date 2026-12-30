@@ -34,6 +34,8 @@ const loops = {
     input.write('a\nb\n');
     await left;
     assert.strictEqual(rl.closed, true);
+    assert.strictEqual(input.isPaused(), true);
+    assert.strictEqual(input.destroyed, false);
     assert.strictEqual(input.listenerCount('data'), 0);
     assert.strictEqual(input.listenerCount('end'), 0);
     assert.strictEqual(input.listenerCount('error'), 0);
