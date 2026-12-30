@@ -101,6 +101,12 @@ async function test(destination, chunks) {
   destroyed.destroy(new Error('expected'));
   await new Promise((resolve) => destroyed.on('close', resolve));
 
+  // A failed pipeline is also done if a listener of the user throws.
+  const throwing = new Writable();
+  throwing.on('unpipe', () => fail());
+  process.once('uncaughtException', common.mustCall((err) => assert.strictEqual(err.message, 'expected')));
+  await assert.rejects(pipeline(createFailing(), throwing, { end }), error);
+
   // The last stream can also be a function.
   await pipeline(['a'], async function* (source) { yield* source; }, { end });
   await assert.rejects(pipeline(['a'], async function* () { yield fail(); }, { end }), error);
