@@ -57,15 +57,17 @@ async function testClose(name, open, close) {
   for (let i = 0; i < threadPoolSize; i++) {
     readers.push(fs.promises.open(fifo, 'r'));
   }
-  worker.postMessage('close');
-  await once(worker, 'message');
-  await worker.terminate();
-  const count = countFds();
-
-  const writer = fs.openSync(fifo, 'w');
-  for (const reader of await Promise.all(readers)) await reader.close();
-  fs.closeSync(writer);
-  assert.strictEqual(count, 0, name);
+  try {
+    worker.postMessage('close');
+    await once(worker, 'message');
+    await worker.terminate();
+    assert.strictEqual(countFds(), 0, name);
+  } finally {
+    // Otherwise, the process would not exit after an error.
+    const writer = fs.openSync(fifo, 'w');
+    for (const reader of await Promise.all(readers)) await reader.close();
+    fs.closeSync(writer);
+  }
 }
 
 // Nothing receives a file or directory that is opened while the worker is
