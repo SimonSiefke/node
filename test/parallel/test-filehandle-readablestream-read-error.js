@@ -34,6 +34,18 @@ async function openAndFail(options) {
   await file.close();
 })().then(common.mustCall());
 
+// Failing to close the file after that is not an unhandled rejection.
+(async () => {
+  const file = await open(__filename);
+  file.read = common.mustCall(async () => { throw new Error('read failed'); });
+  const { close } = file;
+  file.close = common.mustCall(async () => { throw new Error('close failed'); });
+  const reader = file.readableWebStream({ autoClose: true }).getReader();
+  await assert.rejects(reader.read(), { message: 'read failed' });
+  await setTimeout(1);
+  await close();
+})().then(common.mustCall());
+
 // The stream also fails if the file ends in the middle of an element.
 (async () => {
   const file = await open(__filename);
