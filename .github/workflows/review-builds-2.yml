@@ -9,6 +9,7 @@ on:
 
 env:
   FIXES: worker-start
+  SNAPSHOT_FIXES: worker-start
   MODULES_PATH: /tmp/node-builtin-modules-path/xxxxxxxxxxxxxxxxxxxx
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'
@@ -52,6 +53,13 @@ jobs:
             git apply --allow-empty "leak-patches/$fix.patch"
             ninja -C out/Release node
             cp out/Release/node "$RUNNER_TEMP/binaries/node-$fix"
+            git apply --allow-empty -R "leak-patches/$fix.patch"
+          done
+          for fix in ${SNAPSHOT_FIXES:-}; do
+            git apply --allow-empty "leak-patches/$fix.patch"
+            ./configure --ninja --v8-enable-temporal-support
+            ninja -C out/Release node
+            cp out/Release/node "$RUNNER_TEMP/binaries/node-$fix-snapshot"
             git apply --allow-empty -R "leak-patches/$fix.patch"
           done
           cp leak-patches/*.patch "$RUNNER_TEMP/binaries"
