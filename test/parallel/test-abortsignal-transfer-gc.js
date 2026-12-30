@@ -49,11 +49,26 @@ test('the original signal is not used', async () => {
     const composite = AbortSignal.any([signal]);
     composite.addEventListener('abort', () => listener(signal));
     onGC(composite, { ongc });
+    const frozen = AbortSignal.any([signal]);
+    frozen.addEventListener('abort', listener);
+    Object.freeze(frozen);
+    onGC(frozen, { ongc });
   };
   for (let i = 0; i < 10; i++) {
     run();
   }
-  await gcUntil('signals collected', () => collected === 20);
+  await gcUntil('signals collected', () => collected === 30);
+});
+
+test('a composite signal does not keep a source that can not be aborted any more', async () => {
+  let ref;
+  const composite = (() => {
+    const signal = transfer(transferableAbortController().signal);
+    ref = new WeakRef(signal);
+    return AbortSignal.any([signal, AbortSignal.timeout(common.platformTimeout(3_600_000))]);
+  })();
+  await gcUntil('source collected', () => ref.deref() === undefined);
+  assert.strictEqual(composite.aborted, false);
 });
 
 test('the worker has exited', async () => {
