@@ -220,9 +220,16 @@ function establishWebSocketConnection (url, protocols, client, handler, options)
 
       // The socket has no async context. Run the event handlers of the
       // WebSocket in the context it was created in.
-      response.socket.on('data', bindAsyncContext(handler.onSocketData))
-      response.socket.on('close', bindAsyncContext(handler.onSocketClose))
-      response.socket.on('error', bindAsyncContext(handler.onSocketError))
+      const onSocketData = bindAsyncContext(handler.onSocketData)
+      const onSocketError = bindAsyncContext(handler.onSocketError)
+      response.socket.on('data', onSocketData)
+      response.socket.on('error', onSocketError)
+      response.socket.once('close', bindAsyncContext(() => {
+        // Don't keep the context if only the closed WebSocket is still in use.
+        response.socket.off('data', onSocketData)
+        response.socket.off('error', onSocketError)
+        handler.onSocketClose()
+      }))
 
       handler.wasEverConnected = true
       handler.onConnectionEstablished(response, extensions)
