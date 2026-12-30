@@ -43,6 +43,7 @@ async function checkHandles() {
   await nextTurn();
   await nextTurn();
   await new Promise((resolve) => socket.close(resolve));
+  // The socket has to be gone before the next process is started.
   await nextTurn();
   // This visits all handles.
   process.report.getReport();
@@ -52,16 +53,14 @@ async function checkHandles() {
 async function spawnWithFreeDescriptors(free) {
   const fds = openAll();
   closeAll(fds.splice(0, free));
-  const child = spawn(process.execPath, ['--version']);
+  // With a uid, libuv always uses fork(), which needs more descriptors than
+  // those of the pipes.
+  const child = spawn(process.execPath, { uid: process.getuid() });
   closeAll(fds);
-  // With 6 free descriptors, the process can start when libuv uses
-  // posix_spawn(), which only needs the descriptors of the three pipes.
-  child.on('error', common.mustCallAtLeast((err) => {
+  child.on('error', common.mustCall((err) => {
     assert.strictEqual(err.code, 'EMFILE');
-  }, 0));
-  const closed = new Promise((resolve) => child.on('close', resolve));
+  }));
   await checkHandles();
-  await closed;
 }
 
 (async () => {
@@ -79,12 +78,12 @@ async function spawnWithFreeDescriptors(free) {
   // Enough for the pipes, but not to start the process.
   await spawnWithFreeDescriptors(6);
 
+  fds = openAll();
+  closeAll(fds);
+  assert.strictEqual(fds.length, available);
+
   for (const type of ['pipe', 'overlapped']) {
     assert.throws(() => spawn(process.execPath, { stdio: [type, type, { fd: -1 }] }), { code: 'EINVAL' });
     await checkHandles();
   }
-
-  fds = openAll();
-  closeAll(fds);
-  assert.strictEqual(fds.length, available);
 })().then(common.mustCall());
