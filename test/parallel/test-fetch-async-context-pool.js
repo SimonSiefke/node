@@ -7,26 +7,31 @@ const { AsyncLocalStorage } = require('node:async_hooks');
 const { channel } = require('node:diagnostics_channel');
 const { once } = require('node:events');
 const { createServer } = require('node:http');
+const { setImmediate, setTimeout } = require('node:timers/promises');
 const { gcUntil } = require('../common/gc');
 
 const storage = new AsyncLocalStorage();
 
 async function fetchInContext(url) {
   const store = {};
-  const reference = new WeakRef(store);
-  const { text, responseStore } = await storage.run(store, async () => {
+  const size = await storage.run(store, async () => {
     const response = await fetch(url);
-    const text = await response.text();
-    return { text, responseStore: storage.getStore() };
+    let size = 0;
+    // Read slower than the server sends, so that the end of the response is
+    // handled in the context of the request.
+    for await (const chunk of response.body) {
+      size += chunk.length;
+      await setImmediate();
+    }
+    return size;
   });
-  assert.strictEqual(text, 'ok');
-  assert.strictEqual(responseStore, store);
-  return reference;
+  assert.strictEqual(size, 1_000_000);
+  return new WeakRef(store);
 }
 
 async function checkPool(server, protocol, host) {
   const sockets = new Set();
-  server.on('request', (req, res) => res.end('ok'));
+  server.on('request', (req, res) => res.end('a'.repeat(1_000_000)));
   server.on('connection', (socket) => {
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
@@ -34,7 +39,7 @@ async function checkPool(server, protocol, host) {
 
   // The connection callback should still run in the caller's context.
   const connected = channel('undici:client:connected');
-  const onConnect = common.mustCallAtLeast(() => {
+  const onConnect = common.mustCall(() => {
     assert.ok(storage.getStore());
   });
   connected.subscribe(onConnect);
@@ -43,12 +48,9 @@ async function checkPool(server, protocol, host) {
   await once(server, 'listening');
   try {
     const url = `${protocol}://${host}:${server.address().port}`;
-    const refs = [];
-    for (let i = 0; i < 10; i++) {
-      refs.push(await fetchInContext(url));
-    }
-    await gcUntil('collect fetch contexts while sockets remain open',
-                  () => refs.every((ref) => ref.deref() === undefined));
+    const ref = await fetchInContext(url);
+    await gcUntil('collect the store while the connection is open',
+                  () => ref.deref() === undefined);
     assert.ok(sockets.size > 0);
   } finally {
     connected.unsubscribe(onConnect);
@@ -65,6 +67,8 @@ async function main() {
     const { createSecureServer } = require('node:http2');
     const { setDefaultCACertificates } = require('node:tls');
     setDefaultCACertificates([fixtures.readKey('fake-startcom-root-cert.pem')]);
+    // Let the shared timer of Undici run out, so that it is started again.
+    await setTimeout(1500);
     await checkPool(createSecureServer({
       key: fixtures.readKey('agent8-key.pem'),
       cert: fixtures.readKey('agent8-cert.pem'),

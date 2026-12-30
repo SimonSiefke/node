@@ -1120,7 +1120,13 @@ var require_fixed_queue = __commonJS({
 var require_async_context = __commonJS({
   "lib/util/async-context.js"(exports2, module2) {
     "use strict";
-    var asyncContextFrame = true ? require("internal/async_context_frame") : null;
+    var asyncContextFrame = null;
+    if (true) {
+      try {
+        asyncContextFrame = require("internal/async_context_frame");
+      } catch {
+      }
+    }
     function runWithoutAsyncContext(fn, ...args) {
       if (!asyncContextFrame) return fn(...args);
       const previous = asyncContextFrame.exchange(void 0);
@@ -1194,7 +1200,7 @@ var require_timers = __commonJS({
     __name(onTick, "onTick");
     function refreshTimeout() {
       if (fastNowTimeout?.refresh) {
-        fastNowTimeout.refresh();
+        runWithoutAsyncContext(() => fastNowTimeout.refresh());
       } else {
         clearTimeout(fastNowTimeout);
         fastNowTimeout = runWithoutAsyncContext(setTimeout, onTick, TICK_MS);
@@ -5909,7 +5915,7 @@ var require_connect = __commonJS({
       timeout = timeout == null ? 1e4 : timeout;
       allowH2 = allowH2 != null ? allowH2 : true;
       return /* @__PURE__ */ __name(function connect({ hostname, host, protocol, port, servername, localAddress, httpSocket }, callback) {
-        const preserveContext = options.lookup || options.checkServerIdentity || options.pskCallback || httpSocket;
+        const preserveContext = options.lookup || options.checkServerIdentity || options.pskCallback;
         const connectSocket = preserveContext ? (fn, opts2) => fn(opts2) : runWithoutAsyncContext;
         if (!preserveContext) callback = bindAsyncContext(callback);
         let socket;
@@ -7374,6 +7380,7 @@ var require_client_h1 = __commonJS({
     var util = require_util();
     var { channels } = require_diagnostics();
     var timers = require_timers();
+    var { runWithoutAsyncContext } = require_async_context();
     var {
       RequestContentLengthMismatchError,
       ResponseContentLengthMismatchError,
@@ -7604,7 +7611,7 @@ var require_client_h1 = __commonJS({
             if (type & USE_FAST_TIMER) {
               this.timeout = timers.setFastTimeout(onParserTimeout, delay, this.timeoutWeakRef);
             } else {
-              this.timeout = setTimeout(onParserTimeout, delay, this.timeoutWeakRef);
+              this.timeout = runWithoutAsyncContext(setTimeout, onParserTimeout, delay, this.timeoutWeakRef);
               this.timeout?.unref();
             }
           }
@@ -12012,6 +12019,7 @@ var require_socks5_proxy_agent = __commonJS({
     var { kBusy, kHasConnectedClient, kDispatch, kClose, kDestroy } = require_symbols();
     var Pool = require_pool();
     var buildConnector = require_connect();
+    var { runWithoutAsyncContext } = require_async_context();
     var { setupConnectTimeout, getServerName } = require_util();
     var { debuglog } = require("node:util");
     var debug = debuglog("undici:socks5-proxy");
@@ -12192,7 +12200,9 @@ var require_socks5_proxy_agent = __commonJS({
                       tls = require("node:tls");
                     }
                     debug("upgrading to TLS");
-                    finalSocket = tls.connect({
+                    const { checkServerIdentity, pskCallback } = this[kRequestTls];
+                    const connectSocket = checkServerIdentity || pskCallback ? (fn, opts2) => fn(opts2) : runWithoutAsyncContext;
+                    finalSocket = connectSocket(tls.connect, {
                       ...this[kRequestTls],
                       socket,
                       servername: this[kRequestTls]?.servername || targetHost
@@ -16387,6 +16397,7 @@ var require_connection = __commonJS({
     var { WebsocketFrameSend } = require_frame();
     var assert = require("node:assert");
     var { runtimeFeatures } = require_runtime_features();
+    var { bindAsyncContext } = require_async_context();
     var crypto = runtimeFeatures.has("crypto") ? require("node:crypto") : null;
     var warningEmitted = false;
     function establishWebSocketConnection(url, protocols, client, handler, options) {
@@ -16474,9 +16485,9 @@ var require_connection = __commonJS({
           if (response.socket.session != null) {
             response.socket.allowHalfOpen = false;
           }
-          response.socket.on("data", handler.onSocketData);
-          response.socket.on("close", handler.onSocketClose);
-          response.socket.on("error", handler.onSocketError);
+          response.socket.on("data", bindAsyncContext(handler.onSocketData));
+          response.socket.on("close", bindAsyncContext(handler.onSocketClose));
+          response.socket.on("error", bindAsyncContext(handler.onSocketError));
           handler.wasEverConnected = true;
           handler.onConnectionEstablished(response, extensions);
         }

@@ -2,9 +2,14 @@
 
 // The Node.js built-in can load the async context frame. Bundled dependencies
 // don't get internalBinding, so check for the flag that is set by build:node.
-const asyncContextFrame = typeof esbuildDetection !== 'undefined'
-  ? require('internal/async_context_frame')
-  : null
+let asyncContextFrame = null
+if (typeof esbuildDetection !== 'undefined') {
+  try {
+    asyncContextFrame = require('internal/async_context_frame')
+  } catch {
+    // The bundle was not loaded by Node.js itself.
+  }
+}
 
 function runWithoutAsyncContext (fn, ...args) {
   if (!asyncContextFrame) return fn(...args)

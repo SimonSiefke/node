@@ -195,7 +195,8 @@ function refreshTimeout () {
   // Some timer objects returned by setTimeout may not have a .refresh()
   // method (e.g. mocked timers in tests).
   if (fastNowTimeout?.refresh) {
-    fastNowTimeout.refresh()
+    // Refreshing a timer that has already fired captures the context again.
+    runWithoutAsyncContext(() => fastNowTimeout.refresh())
     // fastNowTimeout is not instantiated yet or refresh is not available,
     // create a new Timer.
   } else {

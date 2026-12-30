@@ -9,6 +9,7 @@ const { getDecodeSplit } = require('../fetch/util')
 const { WebsocketFrameSend } = require('./frame')
 const assert = require('node:assert')
 const { runtimeFeatures } = require('../../util/runtime-features')
+const { bindAsyncContext } = require('../../util/async-context')
 
 const crypto = runtimeFeatures.has('crypto')
   ? require('node:crypto')
@@ -217,9 +218,11 @@ function establishWebSocketConnection (url, protocols, client, handler, options)
         response.socket.allowHalfOpen = false
       }
 
-      response.socket.on('data', handler.onSocketData)
-      response.socket.on('close', handler.onSocketClose)
-      response.socket.on('error', handler.onSocketError)
+      // The socket has no async context. Run the event handlers of the
+      // WebSocket in the context it was created in.
+      response.socket.on('data', bindAsyncContext(handler.onSocketData))
+      response.socket.on('close', bindAsyncContext(handler.onSocketClose))
+      response.socket.on('error', bindAsyncContext(handler.onSocketError))
 
       handler.wasEverConnected = true
       handler.onConnectionEstablished(response, extensions)

@@ -78,7 +78,7 @@ function buildConnector ({ allowH2, preferH2, useH2c, maxCachedSessions, socketP
   return function connect ({ hostname, host, protocol, port, servername, localAddress, httpSocket }, callback) {
     // A pooled socket can outlive the request that starts the connection.
     // Keep callbacks supplied in connector options in their usual context.
-    const preserveContext = options.lookup || options.checkServerIdentity || options.pskCallback || httpSocket
+    const preserveContext = options.lookup || options.checkServerIdentity || options.pskCallback
     const connectSocket = preserveContext ? (fn, opts) => fn(opts) : runWithoutAsyncContext
     if (!preserveContext) callback = bindAsyncContext(callback)
 
