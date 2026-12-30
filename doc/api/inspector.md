@@ -347,9 +347,13 @@ by V8. Chrome DevTools Protocol domain provides an interface for interacting
 with one of the runtime agents used to inspect the application state and listen
 to the run-time events.
 
-You can not set `reportProgress` to `true` when sending a
+If `reportProgress` is set to `true` when sending a
 `HeapProfiler.takeHeapSnapshot` or `HeapProfiler.stopTrackingHeapObjects`
-command to V8.
+command to V8 in a session connected with [`session.connect()`][], the
+`HeapProfiler.reportHeapSnapshotProgress` notifications are emitted after the
+snapshot was created, because no JavaScript can run on the same thread while V8
+iterates over the heap. Use [`session.connectToMainThread()`][] in a worker to
+receive them while the snapshot is being created.
 
 #### Example usage
 

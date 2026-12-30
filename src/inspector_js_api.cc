@@ -10,6 +10,7 @@
 #include "node_watchdog.h"
 #include "util-inl.h"
 #include "v8-inspector.h"
+#include "v8-profiler.h"
 #include "v8.h"
 
 #include <memory>
@@ -101,7 +102,17 @@ class JSBindingsConnection : public BaseObject {
   }
 
   void SendMessageToFrontend(const v8_inspector::StringView& message) {
-    if (in_gc_ || delivering_ || !pending_messages_.empty()) {
+    // The progress of a heap snapshot is reported while V8 iterates over the
+    // heap. Calling JavaScript would modify the heap, so deliver the progress
+    // together with the next message, which is sent when V8 is done.
+    const bool in_heap_snapshot =
+        env()->isolate()->GetHeapProfiler()->IsTakingSnapshot();
+    if (has_pending_progress_ && !in_heap_snapshot && !in_gc_ && !delivering_) {
+      FlushPendingMessages();
+    }
+    if (in_heap_snapshot) has_pending_progress_ = true;
+    if (in_gc_ || in_heap_snapshot || delivering_ ||
+        !pending_messages_.empty()) {
       pending_messages_.emplace_back(
           message.is8Bit()
               ? std::u16string(message.characters8(),
@@ -137,6 +148,7 @@ class JSBindingsConnection : public BaseObject {
 
   void FlushPendingMessages() {
     flush_scheduled_ = false;
+    has_pending_progress_ = false;
     if (pending_messages_.empty()) return;
     Isolate* isolate = env()->isolate();
     HandleScope handle_scope(isolate);
@@ -234,6 +246,7 @@ class JSBindingsConnection : public BaseObject {
   bool in_gc_ = false;
   bool delivering_ = false;
   bool flush_scheduled_ = false;
+  bool has_pending_progress_ = false;
 };
 
 static bool InspectorEnabled(Environment* env) {
