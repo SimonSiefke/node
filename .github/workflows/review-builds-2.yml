@@ -8,7 +8,7 @@ on:
     branches: [ci/review-builds-2]
 
 env:
-  FIXES: permission-drop
+  FIXES: s10 s16 s26 s39 s43
   SNAPSHOT_FIXES: ""
   MODULES_PATH: /tmp/node-builtin-modules-path/xxxxxxxxxxxxxxxxxxxx
   CLANG_VERSION: '19'
