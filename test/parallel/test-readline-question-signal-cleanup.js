@@ -31,6 +31,18 @@ for (const terminal of [true, false]) {
   }));
 }
 
+// Another 'close' listener throws.
+{
+  const { signal } = new AbortController();
+  const { rl } = createInterface(readline);
+  rl.on('close', common.mustCall(() => { throw new Error('expected'); }));
+  rl.question('hello?', { signal }, common.mustNotCall());
+  assert.throws(() => rl.close(), { message: 'expected' });
+  process.nextTick(common.mustCall(() => {
+    assert.strictEqual(getAbortAlgorithmCount(signal), 0);
+  }));
+}
+
 // Answering or aborting the question does not leave a listener on the interface.
 {
   const ac = new AbortController();
@@ -52,13 +64,16 @@ for (const terminal of [true, false]) {
 
 // A question is ignored while another one is pending.
 {
-  const { signal } = new AbortController();
+  const ac = new AbortController();
+  const { signal } = ac;
   const { rl } = createInterface(readline);
   const closeListeners = rl.listenerCount('close');
   rl.question('hello?', common.mustCall());
   rl.question('ignored?', { signal }, common.mustNotCall());
   assert.strictEqual(getAbortAlgorithmCount(signal), 0);
   assert.strictEqual(rl.listenerCount('close'), closeListeners);
+  // Aborting the ignored question does not cancel the pending one.
+  ac.abort();
   rl.write('hi\n');
   rl.close();
 }
@@ -125,5 +140,5 @@ for (const key of ['\x03', '\x04']) {
     name: 'AbortError',
   }).then(common.mustCall());
   rl.close();
-  ac.abort();
+  setImmediate(() => ac.abort());
 }
