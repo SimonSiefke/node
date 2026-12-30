@@ -1,7 +1,8 @@
 'use strict'
 
-// The Node.js built-in has access to the embedder's async context frame.
-const asyncContextFrame = typeof internalBinding === 'function'
+// The Node.js built-in can load the async context frame. Bundled dependencies
+// don't get internalBinding, so check for the flag that is set by build:node.
+const asyncContextFrame = typeof esbuildDetection !== 'undefined'
   ? require('internal/async_context_frame')
   : null
 

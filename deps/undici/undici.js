@@ -1120,7 +1120,7 @@ var require_fixed_queue = __commonJS({
 var require_async_context = __commonJS({
   "lib/util/async-context.js"(exports2, module2) {
     "use strict";
-    var asyncContextFrame = typeof internalBinding === "function" ? require("internal/async_context_frame") : null;
+    var asyncContextFrame = true ? require("internal/async_context_frame") : null;
     function runWithoutAsyncContext(fn, ...args) {
       if (!asyncContextFrame) return fn(...args);
       const previous = asyncContextFrame.exchange(void 0);
