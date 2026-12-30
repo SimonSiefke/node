@@ -52,4 +52,16 @@ const vfs = require('node:vfs');
     queueMicrotask(() => ac.abort());
     await assert.rejects(pending, { name: 'AbortError' });
   }
+
+  // Aborting after the promises.watch iterator was closed has no effect,
+  // matching native fs.promises.watch
+  {
+    const myVfs = vfs.create();
+    myVfs.writeFileSync('/p3.txt', 'a');
+    const ac = new AbortController();
+    const iter = myVfs.promises.watch('/p3.txt', { signal: ac.signal });
+    await iter.return();
+    ac.abort();
+    assert.deepStrictEqual(await iter.next(), { done: true, value: undefined });
+  }
 })().then(common.mustCall());
