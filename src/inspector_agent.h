@@ -118,6 +118,10 @@ class Agent {
 
   std::string GetWsUrl() const;
 
+  // For requests that don't come from JavaScript, where an exception can't be
+  // handled.
+  bool HasPermission() const;
+
   // Can only be called from the main thread.
   bool StartIoThread();
 
@@ -136,6 +140,7 @@ class Agent {
   std::shared_ptr<NetworkResourceManager> GetNetworkResourceManager();
 
  private:
+  void StartRequestedIoThread();
   void SyncAsyncHookState();
   void ToggleNetworkTracking(v8::Isolate* isolate, v8::Local<v8::Function> fn);
 

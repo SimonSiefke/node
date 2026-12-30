@@ -101,9 +101,9 @@ class Permission {
   }
 
   // The check alone, without the diagnostics channel message a denial
-  // publishes: for threads other than the one that owns `env`, which
-  // report their denials from that thread with PublishDenied(). Only the
-  // file system scopes may be checked this way.
+  // publishes: for code that can't run JavaScript, and for threads other than
+  // the one that owns `env`, which report their denials from that thread with
+  // PublishDenied(). Other threads may only check the file system scopes.
   bool is_granted_quiet(Environment* env,
                         PermissionScope permission,
                         std::string_view res = "") const;

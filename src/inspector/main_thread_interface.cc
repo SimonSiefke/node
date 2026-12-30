@@ -141,15 +141,8 @@ class MainThreadSessionState {
 
   void Connect(std::unique_ptr<InspectorSessionDelegate> delegate) {
     Agent* agent = thread_->inspector_agent();
-    if (agent == nullptr) return;
-    // A debugger can connect after the permission was dropped. There is no
-    // JavaScript on the stack that could handle an exception.
-    Environment* env = agent->env();
-    if (!env->permission()->is_granted_quiet(
-            env, permission::PermissionScope::kInspector, "Connect") &&
-        !env->permission()->warning_only()) {
-      return;
-    }
+    // A debugger can connect after the permission was dropped.
+    if (agent == nullptr || !agent->HasPermission()) return;
     session_ = agent->Connect(std::move(delegate), prevent_shutdown_);
   }
 
