@@ -81,9 +81,12 @@ async function closeHandleDuringRead() {
 
 async function closeHandleInClose() {
   const handle = await open(path, 'r+');
-  const reader = handle.createReadStream();
-  reader.close = () => handle.close();
-  await reader.close();
+  const writer = handle.createWriteStream();
+  writer.close = () => handle.close();
+  writer.write('abc');
+  await writer.close();
+  // The buffered data was written before the handle was closed.
+  assert.strictEqual(writer.writableFinished, true);
 }
 
 async function abortFailedStream() {
