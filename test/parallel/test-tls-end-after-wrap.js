@@ -26,14 +26,14 @@ const tests = [
     inner.end();
     outer.end();
   },
-  (outer) => {
+  common.mustCall((outer) => {
     outer.write('a');
     const inner = new tls.TLSSocket(outer, { isServer: true, key, cert });
     // The outer socket is busy, so this write is finished later.
-    inner.write('');
+    inner.write('', common.mustCall());
     outer.destroy();
     inner.destroy();
-  },
+  }),
 ];
 
 const countdown = new Countdown(tests.length, () => server.close());

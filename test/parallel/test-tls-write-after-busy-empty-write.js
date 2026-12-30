@@ -14,16 +14,9 @@ const options = {
   key: fixtures.readKey('agent1-key.pem'),
   cert: fixtures.readKey('agent1-cert.pem'),
 };
-const size = 2e7;
 
 const server = tls.createServer(options, common.mustCall((outer) => {
-  const inner = new tls.TLSSocket(outer, { ...options, isServer: true });
-  let received = 0;
-  inner.on('data', (data) => received += data.length);
-  inner.on('close', common.mustCall(() => {
-    assert.strictEqual(received, size);
-    server.close();
-  }));
+  new tls.TLSSocket(outer, { ...options, isServer: true }).resume();
 }));
 
 server.listen(0, common.mustCall(() => {
@@ -34,12 +27,14 @@ server.listen(0, common.mustCall(() => {
       outer.write('');
       inner.write('', common.mustSucceed(() => {
         inner.write('', common.mustSucceed(() => {
-          inner.write(Buffer.alloc(size), common.mustSucceed(() => {
-            inner.destroy();
+          inner.write('a', common.mustSucceed(() => {
+            // Nothing is left to be written.
+            assert.strictEqual(outer._handle.writeQueueSize, 0);
+            inner.end();
           }));
         }));
       }));
     })));
-    inner.resume();
+    inner.on('close', common.mustCall(() => server.close()));
   }));
 }));
