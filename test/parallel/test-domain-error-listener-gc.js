@@ -25,6 +25,11 @@ const hasExceptionHandler = () => process.hasUncaughtExceptionCaptureCallback();
   assert.strictEqual(hasExceptionHandler(), false);
   a.on('error', listener);
   assert.strictEqual(hasExceptionHandler(), true);
+  // Removing a listener that was not counted does not change the count.
+  b.removeAllListeners('newListener');
+  b.on('error', listener);
+  b.removeListener('error', listener);
+  assert.strictEqual(hasExceptionHandler(), true);
   a.removeAllListeners('error');
   assert.strictEqual(hasExceptionHandler(), false);
 }
