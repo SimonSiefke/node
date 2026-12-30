@@ -1,6 +1,7 @@
 'use strict';
 
-// The file must be closed if the statCheck() callback throws.
+// The file must be closed once if the statCheck() callback throws or returns
+// false.
 
 const common = require('../common');
 if (!common.hasCrypto)
@@ -15,37 +16,41 @@ process.once('uncaughtException', common.mustCall((err) => {
   assert.strictEqual(err, error);
 }));
 
-let fd;
+const fds = [];
 const { open, close } = fs;
 fs.open = common.mustCall((path, flags, callback) => {
   open(path, flags, common.mustSucceed((result) => {
-    fd = result;
+    fds.push(result);
     callback(null, result);
   }));
-});
+}, 2);
 fs.close = common.mustCall((closed, callback) => {
-  assert.strictEqual(closed, fd);
+  assert.strictEqual(closed, fds.shift());
   close(closed, callback);
-});
+}, 2);
 
 const server = http2.createServer();
-server.on('stream', common.mustCall((stream) => {
-  stream.on('error', () => {});
+server.on('stream', common.mustCall((stream, headers) => {
+  stream.on('error', common.mustNotCall());
   stream.respondWithFile(__filename, {}, {
     statCheck: common.mustCall(() => {
       setImmediate(() => stream.close());
-      throw error;
+      if (headers[':path'] === '/throw')
+        throw error;
+      return false;
     }),
   });
-}));
+}, 2));
 
-server.listen(0, common.mustCall(() => {
+server.listen(0, common.mustCall(async () => {
   const client = http2.connect(`http://localhost:${server.address().port}`);
-  const req = client.request();
-  req.on('error', () => {});
-  req.resume();
-  req.on('close', common.mustCall(() => {
-    client.close();
-    server.close();
-  }));
+  for (const path of ['/throw', '/false']) {
+    const req = client.request({ ':path': path });
+    // The stream is closed without a response.
+    req.on('error', () => {});
+    req.resume();
+    await new Promise((resolve) => req.on('close', resolve));
+  }
+  client.close();
+  server.close();
 }));
