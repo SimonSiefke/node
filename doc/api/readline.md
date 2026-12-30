@@ -413,8 +413,11 @@ stream as a string. This method allows asynchronous iteration of
 Errors in the input stream are not forwarded.
 
 If the loop is terminated with `break`, `throw`, or `return`,
-[`rl.close()`][] will be called. In other words, iterating over a
-`InterfaceConstructor` will always consume the input stream fully.
+[`rl.close()`][] will be called, and the interface cannot be used again. The
+`input` stream is paused then, but not destroyed. Lines that the
+interface has already read are lost. Call `input.resume()` to let the rest of the
+input flow, or destroy the stream if the rest is not needed, for example to
+close the file that it reads from.
 
 Performance is not on par with the traditional `'line'` event API. Use `'line'`
 instead for performance-sensitive applications.

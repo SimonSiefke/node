@@ -789,6 +789,9 @@ added: v18.11.0
 Convenience method to create a `readline` interface and stream over the file.
 See [`filehandle.createReadStream()`][] for the options.
 
+If `autoClose` is `true`, the file is also closed when a `for await...of` loop
+over the interface is terminated early, for example with `break`.
+
 ```mjs
 import { open } from 'node:fs/promises';
 
