@@ -2,50 +2,69 @@
 'use strict';
 
 const common = require('../common');
+const { gcUntil } = require('../common/gc');
 const assert = require('node:assert/strict');
 const { AsyncLocalStorage } = require('node:async_hooks');
-const { once } = require('node:events');
 const { Agent, createServer, get } = require('node:http');
-const { gcUntil } = require('../common/gc');
+const { connect } = require('node:net');
 
 const storage = new AsyncLocalStorage();
-const refs = [];
-const agent = new Agent({ keepAlive: true, maxSockets: 1 });
-const server = createServer({ keepAliveTimeout: 60_000 }, (req, res) => {
-  // The shared Date cache uses a separate, short-lived timer.
-  res.sendDate = false;
-  const store = {};
-  refs.push(new WeakRef(store));
-  storage.run(store, () => {
-    setImmediate(() => res.end('ok'));
-  });
-});
 
-async function main() {
-  let connections = 0;
-  server.on('connection', () => connections++);
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+// An idle keep-alive connection must not keep the store of its last request.
+{
+  let ref;
+  const server = createServer({ keepAliveTimeout: 60_000 }, common.mustCall((req, res) => {
+    // The timer of the shared Date cache keeps the store too, for up to a second.
+    res.sendDate = false;
+    const store = {};
+    ref = new WeakRef(store);
+    storage.run(store, common.mustCall(() => {
+      // Runs after the timer was started, in the context of the request.
+      res.on('finish', common.mustCall(() => {
+        assert.strictEqual(storage.getStore(), ref.deref());
+      }));
+      res.end();
+    }));
+  }));
 
-  const port = server.address().port;
-  try {
-    for (let i = 0; i < 10; i++) {
-      const request = get({ host: '127.0.0.1', port, agent });
-      const [response] = await once(request, 'response');
-      response.resume();
-      await once(response, 'end');
-    }
-    await gcUntil('collect completed request contexts on an idle HTTP socket',
-                  () => refs.every((ref) => ref.deref() === undefined));
-    assert.strictEqual(connections, 1);
-    const count = await new Promise((resolve, reject) => {
-      server.getConnections((err, count) => (err ? reject(err) : resolve(count)));
-    });
-    assert.strictEqual(count, 1);
-  } finally {
-    agent.destroy();
-    server.close();
-  }
+  server.listen(0, common.mustCall(() => {
+    const agent = new Agent({ keepAlive: true });
+    get({ port: server.address().port, agent }, common.mustCall((res) => {
+      res.resume();
+      res.on('end', common.mustCall(async () => {
+        await gcUntil('store is collected', () => ref.deref() === undefined);
+        // The connection is still open.
+        server.getConnections(common.mustSucceed((count) => {
+          assert.strictEqual(count, 1);
+          agent.destroy();
+          server.close();
+        }));
+      }));
+    }));
+  }));
 }
 
-main().then(common.mustCall());
+// The keep-alive timeout runs in the context of the connection, which is the
+// one that listen() was called in.
+{
+  const server = createServer({
+    keepAliveTimeout: 1,
+    keepAliveTimeoutBuffer: 0,
+  }, common.mustCall((req, res) => {
+    storage.run('request', () => res.end());
+  }));
+
+  server.on('timeout', common.mustCall((socket) => {
+    assert.strictEqual(storage.getStore(), 'server');
+    socket.destroy();
+    server.close();
+  }));
+
+  storage.run('server', common.mustCall(() => {
+    server.listen(0, common.mustCall(() => {
+      const client = connect(server.address().port);
+      client.write('GET / HTTP/1.1\r\nHost: localhost\r\n\r\n');
+      client.resume();
+    }));
+  }));
+}
