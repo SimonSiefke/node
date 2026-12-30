@@ -951,7 +951,8 @@ bool Agent::Start(const std::string& path,
              uv_async_init(parent_env_->event_loop(),
                            start_io_thread_async_,
                            [](uv_async_t* handle) {
-                             static_cast<Agent*>(handle->data)->StartIoThread();
+                             static_cast<Agent*>(handle->data)
+                                 ->StartRequestedIoThread();
                            }));
     uv_unref(reinterpret_cast<uv_handle_t*>(start_io_thread_async_));
     {
@@ -977,6 +978,19 @@ bool Agent::Start(const std::string& path,
     return false;
   }
   return true;
+}
+
+bool Agent::HasPermission() const {
+  auto* permissions = parent_env_->permission();
+  // V8 may not allow JavaScript here, so check without publishing to the
+  // diagnostics channel.
+  return permissions->warning_only() ||
+         permissions->is_granted_quiet(
+             parent_env_, permission::PermissionScope::kInspector);
+}
+
+void Agent::StartRequestedIoThread() {
+  if (HasPermission()) StartIoThread();
 }
 
 bool Agent::StartIoThread() {
@@ -1132,9 +1146,8 @@ void Agent::ToggleNetworkTracking(Isolate* isolate, Local<Function> fn) {
 }
 
 void Agent::WaitForDisconnect() {
-  THROW_IF_INSUFFICIENT_PERMISSIONS(parent_env_,
-                                    permission::PermissionScope::kInspector,
-                                    "WaitForDisconnect");
+  // This is part of the shutdown of the inspector, so it is also needed when
+  // the permission to use the inspector was dropped.
   if (!parent_env_->should_create_inspector() && !client_) {
     ThrowUninitializedInspectorError(parent_env_);
     return;
@@ -1283,7 +1296,7 @@ void Agent::RequestIoThreadStart() {
     return;
   }
   parent_env_->RequestInterrupt([this](Environment*) {
-    StartIoThread();
+    StartRequestedIoThread();
   });
   uv_async_send(start_io_thread_async_);
 }
@@ -1372,10 +1385,8 @@ void Agent::StopIfWaitingForConnect() {
 }
 
 std::shared_ptr<WorkerManager> Agent::GetWorkerManager() {
-  THROW_IF_INSUFFICIENT_PERMISSIONS(parent_env_,
-                                    permission::PermissionScope::kInspector,
-                                    "GetWorkerManager",
-                                    std::unique_ptr<WorkerManager>{});
+  // This is used when a worker starts or ends. The permission was checked when
+  // the worker was created.
   if (!parent_env_->should_create_inspector() && !client_) {
     ThrowUninitializedInspectorError(parent_env_);
     return std::unique_ptr<WorkerManager>{};

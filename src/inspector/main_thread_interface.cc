@@ -141,12 +141,13 @@ class MainThreadSessionState {
 
   void Connect(std::unique_ptr<InspectorSessionDelegate> delegate) {
     Agent* agent = thread_->inspector_agent();
-    if (agent != nullptr)
-      session_ = agent->Connect(std::move(delegate), prevent_shutdown_);
+    // A debugger can connect after the permission was dropped.
+    if (agent == nullptr || !agent->HasPermission()) return;
+    session_ = agent->Connect(std::move(delegate), prevent_shutdown_);
   }
 
   void Dispatch(std::unique_ptr<StringBuffer> message) {
-    session_->Dispatch(message->string());
+    if (session_) session_->Dispatch(message->string());
   }
 
  private:
