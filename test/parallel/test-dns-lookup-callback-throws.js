@@ -16,5 +16,6 @@ dns.lookup('localhost', common.mustCall(() => { throw error; }));
 dns.lookup('localhost', common.mustSucceed());
 dns.lookup('localhost', common.mustCall(() => { throw error; }));
 dns.lookup('localhost', { all: true }, common.mustSucceed((addresses) => {
+  assert.ok(Array.isArray(addresses));
   assert.notStrictEqual(addresses.length, 0);
 }));
