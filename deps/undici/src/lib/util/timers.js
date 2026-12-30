@@ -1,5 +1,7 @@
 'use strict'
 
+const { runWithoutAsyncContext } = require('./async-context')
+
 /**
  * This module offers an optimized timer implementation designed for scenarios
  * where high precision is not critical.
@@ -193,12 +195,14 @@ function refreshTimeout () {
   // Some timer objects returned by setTimeout may not have a .refresh()
   // method (e.g. mocked timers in tests).
   if (fastNowTimeout?.refresh) {
-    fastNowTimeout.refresh()
+    // Refreshing a timer that has already fired captures the context again.
+    runWithoutAsyncContext(() => fastNowTimeout.refresh())
     // fastNowTimeout is not instantiated yet or refresh is not available,
     // create a new Timer.
   } else {
     clearTimeout(fastNowTimeout)
-    fastNowTimeout = setTimeout(onTick, TICK_MS)
+    // This timer services many requests and can be refreshed indefinitely.
+    fastNowTimeout = runWithoutAsyncContext(setTimeout, onTick, TICK_MS)
     // If the Timer has an unref method, call it to allow the process to exit,
     // if there are no other active handles. When using fake timers or mocked
     // environments (like Jest), .unref() may not be defined,

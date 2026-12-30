@@ -3,6 +3,7 @@
 const net = require('node:net')
 const assert = require('node:assert')
 const util = require('./util')
+const { runWithoutAsyncContext, bindAsyncContext } = require('../util/async-context')
 const { InvalidArgumentError, ConnectTimeoutError } = require('./errors')
 
 let tls // include tls conditionally since it is not always available
@@ -75,6 +76,12 @@ function buildConnector ({ allowH2, preferH2, useH2c, maxCachedSessions, socketP
   timeout = timeout == null ? 10e3 : timeout
   allowH2 = allowH2 != null ? allowH2 : true
   return function connect ({ hostname, host, protocol, port, servername, localAddress, httpSocket }, callback) {
+    // A pooled socket can outlive the request that starts the connection.
+    // Keep callbacks supplied in connector options in their usual context.
+    const preserveContext = options.lookup || options.checkServerIdentity || options.pskCallback
+    const connectSocket = preserveContext ? (fn, opts) => fn(opts) : runWithoutAsyncContext
+    if (!preserveContext) callback = bindAsyncContext(callback)
+
     let socket
     if (protocol === 'https:') {
       if (!tls) {
@@ -89,7 +96,7 @@ function buildConnector ({ allowH2, preferH2, useH2c, maxCachedSessions, socketP
 
       port = port || 443
 
-      socket = tls.connect({
+      socket = connectSocket(tls.connect, {
         highWaterMark: 16384, // TLS in node can't have bigger HWM anyway...
         ...options,
         servername,
@@ -131,7 +138,7 @@ function buildConnector ({ allowH2, preferH2, useH2c, maxCachedSessions, socketP
         }
       }
 
-      socket = net.connect(connectOptions)
+      socket = connectSocket(net.connect, connectOptions)
       if (useH2c === true) {
         socket.alpnProtocol = 'h2'
       }

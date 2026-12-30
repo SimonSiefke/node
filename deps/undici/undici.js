@@ -1116,10 +1116,49 @@ var require_fixed_queue = __commonJS({
   }
 });
 
+// lib/util/async-context.js
+var require_async_context = __commonJS({
+  "lib/util/async-context.js"(exports2, module2) {
+    "use strict";
+    var asyncContextFrame = null;
+    if (true) {
+      try {
+        asyncContextFrame = require("internal/async_context_frame");
+      } catch {
+      }
+    }
+    function runWithoutAsyncContext(fn, ...args) {
+      if (!asyncContextFrame) return fn(...args);
+      const previous = asyncContextFrame.exchange(void 0);
+      try {
+        return fn(...args);
+      } finally {
+        asyncContextFrame.set(previous);
+      }
+    }
+    __name(runWithoutAsyncContext, "runWithoutAsyncContext");
+    function bindAsyncContext(fn) {
+      const frame = asyncContextFrame?.current();
+      if (!fn || frame === void 0) return fn;
+      return (...args) => {
+        const previous = asyncContextFrame.exchange(frame);
+        try {
+          return fn(...args);
+        } finally {
+          asyncContextFrame.set(previous);
+        }
+      };
+    }
+    __name(bindAsyncContext, "bindAsyncContext");
+    module2.exports = { runWithoutAsyncContext, bindAsyncContext };
+  }
+});
+
 // lib/util/timers.js
 var require_timers = __commonJS({
   "lib/util/timers.js"(exports2, module2) {
     "use strict";
+    var { runWithoutAsyncContext } = require_async_context();
     var fastNow = 0;
     var RESOLUTION_MS = 1e3;
     var TICK_MS = (RESOLUTION_MS >> 1) - 1;
@@ -1161,10 +1200,10 @@ var require_timers = __commonJS({
     __name(onTick, "onTick");
     function refreshTimeout() {
       if (fastNowTimeout?.refresh) {
-        fastNowTimeout.refresh();
+        runWithoutAsyncContext(() => fastNowTimeout.refresh());
       } else {
         clearTimeout(fastNowTimeout);
-        fastNowTimeout = setTimeout(onTick, TICK_MS);
+        fastNowTimeout = runWithoutAsyncContext(setTimeout, onTick, TICK_MS);
         fastNowTimeout?.unref();
       }
     }
@@ -5817,6 +5856,7 @@ var require_connect = __commonJS({
     var net = require("node:net");
     var assert = require("node:assert");
     var util = require_util();
+    var { runWithoutAsyncContext, bindAsyncContext } = require_async_context();
     var { InvalidArgumentError, ConnectTimeoutError } = require_errors();
     var tls;
     var SessionCache = class WeakSessionCache {
@@ -5875,6 +5915,9 @@ var require_connect = __commonJS({
       timeout = timeout == null ? 1e4 : timeout;
       allowH2 = allowH2 != null ? allowH2 : true;
       return /* @__PURE__ */ __name(function connect({ hostname, host, protocol, port, servername, localAddress, httpSocket }, callback) {
+        const preserveContext = options.lookup || options.checkServerIdentity || options.pskCallback;
+        const connectSocket = preserveContext ? (fn, opts2) => fn(opts2) : runWithoutAsyncContext;
+        if (!preserveContext) callback = bindAsyncContext(callback);
         let socket;
         if (protocol === "https:") {
           if (!tls) {
@@ -5885,7 +5928,7 @@ var require_connect = __commonJS({
           assert(sessionKey);
           const session = customSession || sessionCache.get(sessionKey) || null;
           port = port || 443;
-          socket = tls.connect({
+          socket = connectSocket(tls.connect, {
             highWaterMark: 16384,
             // TLS in node can't have bigger HWM anyway...
             ...options,
@@ -5923,7 +5966,7 @@ var require_connect = __commonJS({
               }
             };
           }
-          socket = net.connect(connectOptions);
+          socket = connectSocket(net.connect, connectOptions);
           if (useH2c === true) {
             socket.alpnProtocol = "h2";
           }
@@ -7337,6 +7380,7 @@ var require_client_h1 = __commonJS({
     var util = require_util();
     var { channels } = require_diagnostics();
     var timers = require_timers();
+    var { runWithoutAsyncContext } = require_async_context();
     var {
       RequestContentLengthMismatchError,
       ResponseContentLengthMismatchError,
@@ -7567,7 +7611,7 @@ var require_client_h1 = __commonJS({
             if (type & USE_FAST_TIMER) {
               this.timeout = timers.setFastTimeout(onParserTimeout, delay, this.timeoutWeakRef);
             } else {
-              this.timeout = setTimeout(onParserTimeout, delay, this.timeoutWeakRef);
+              this.timeout = runWithoutAsyncContext(setTimeout, onParserTimeout, delay, this.timeoutWeakRef);
               this.timeout?.unref();
             }
           }
@@ -8716,6 +8760,7 @@ var require_client_h2 = __commonJS({
     var assert = require("node:assert");
     var { pipeline } = require("node:stream");
     var util = require_util();
+    var { runWithoutAsyncContext } = require_async_context();
     var {
       RequestContentLengthMismatchError,
       ResponseContentLengthMismatchError,
@@ -8946,7 +8991,8 @@ var require_client_h2 = __commonJS({
       client[kSocket] = socket;
       const http2InitialWindowSize = client[kHTTP2Options].sessionOptions?.initialWindowSize;
       const http2ConnectionWindowSize = client[kHTTP2Options].connectionWindowSize;
-      const session = http2.connect(client[kUrl], {
+      const pingInterval = client[kHTTP2Options].pingInterval;
+      const session = runWithoutAsyncContext(http2.connect, client[kUrl], {
         createConnection: /* @__PURE__ */ __name(() => socket, "createConnection"),
         peerMaxConcurrentStreams: client[kHTTP2Options].maxConcurrentStreams,
         settings: {
@@ -8975,7 +9021,7 @@ var require_client_h2 = __commonJS({
         // refH2Session/unrefH2Session.
         refed: true,
         ping: {
-          interval: client[kHTTP2Options].pingInterval === 0 ? null : setInterval(onHttp2SendPing, client[kHTTP2Options].pingInterval, session).unref(),
+          interval: pingInterval === 0 ? null : runWithoutAsyncContext(setInterval, onHttp2SendPing, pingInterval, session).unref(),
           // Set while a periodic PING waits for its ack.
           pending: false
         }
@@ -9205,7 +9251,7 @@ var require_client_h2 = __commonJS({
       }
       const state = session[kHTTP2SessionState];
       if (state.idleTimeout == null) {
-        state.idleTimeout = setTimeout(onHttp2SessionIdleTimeout, client[kKeepAliveDefaultTimeout], session).unref();
+        state.idleTimeout = runWithoutAsyncContext(setTimeout, onHttp2SessionIdleTimeout, client[kKeepAliveDefaultTimeout], session).unref();
       }
     }
     __name(setHttp2IdleTimeout, "setHttp2IdleTimeout");
@@ -11973,6 +12019,7 @@ var require_socks5_proxy_agent = __commonJS({
     var { kBusy, kHasConnectedClient, kDispatch, kClose, kDestroy } = require_symbols();
     var Pool = require_pool();
     var buildConnector = require_connect();
+    var { runWithoutAsyncContext } = require_async_context();
     var { setupConnectTimeout, getServerName } = require_util();
     var { debuglog } = require("node:util");
     var debug = debuglog("undici:socks5-proxy");
@@ -12153,7 +12200,9 @@ var require_socks5_proxy_agent = __commonJS({
                       tls = require("node:tls");
                     }
                     debug("upgrading to TLS");
-                    finalSocket = tls.connect({
+                    const { checkServerIdentity, pskCallback } = this[kRequestTls];
+                    const connectSocket = checkServerIdentity || pskCallback ? (fn, opts2) => fn(opts2) : runWithoutAsyncContext;
+                    finalSocket = connectSocket(tls.connect, {
                       ...this[kRequestTls],
                       socket,
                       servername: this[kRequestTls]?.servername || targetHost
@@ -16348,8 +16397,12 @@ var require_connection = __commonJS({
     var { WebsocketFrameSend } = require_frame();
     var assert = require("node:assert");
     var { runtimeFeatures } = require_runtime_features();
+    var { bindAsyncContext } = require_async_context();
     var crypto = runtimeFeatures.has("crypto") ? require("node:crypto") : null;
     var warningEmitted = false;
+    function noop() {
+    }
+    __name(noop, "noop");
     function establishWebSocketConnection(url, protocols, client, handler, options) {
       const requestURL = url;
       requestURL.protocol = url.protocol === "ws:" ? "http:" : "https:";
@@ -16435,9 +16488,16 @@ var require_connection = __commonJS({
           if (response.socket.session != null) {
             response.socket.allowHalfOpen = false;
           }
-          response.socket.on("data", handler.onSocketData);
-          response.socket.on("close", handler.onSocketClose);
-          response.socket.on("error", handler.onSocketError);
+          const onSocketData = bindAsyncContext(handler.onSocketData);
+          const onSocketError = bindAsyncContext(handler.onSocketError);
+          response.socket.on("data", onSocketData);
+          response.socket.on("error", onSocketError);
+          response.socket.once("close", bindAsyncContext(() => {
+            response.socket.off("data", onSocketData);
+            response.socket.off("error", onSocketError);
+            response.socket.on("error", noop);
+            handler.onSocketClose();
+          }));
           handler.wasEverConnected = true;
           handler.onConnectionEstablished(response, extensions);
         }

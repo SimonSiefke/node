@@ -6,6 +6,7 @@ const assert = require('node:assert')
 const util = require('../core/util.js')
 const { channels } = require('../core/diagnostics.js')
 const timers = require('../util/timers.js')
+const { runWithoutAsyncContext } = require('../util/async-context')
 const {
   RequestContentLengthMismatchError,
   ResponseContentLengthMismatchError,
@@ -278,7 +279,8 @@ class Parser {
         if (type & USE_FAST_TIMER) {
           this.timeout = timers.setFastTimeout(onParserTimeout, delay, this.timeoutWeakRef)
         } else {
-          this.timeout = setTimeout(onParserTimeout, delay, this.timeoutWeakRef)
+          // The keep-alive timer belongs to the connection, not to the last request.
+          this.timeout = runWithoutAsyncContext(setTimeout, onParserTimeout, delay, this.timeoutWeakRef)
           this.timeout?.unref()
         }
       }

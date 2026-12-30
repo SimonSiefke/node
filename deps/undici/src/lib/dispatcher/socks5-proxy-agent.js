@@ -10,6 +10,7 @@ const { stripIPv6Brackets } = require('../core/socks5-utils')
 const { kBusy, kHasConnectedClient, kDispatch, kClose, kDestroy } = require('../core/symbols')
 const Pool = require('./pool')
 const buildConnector = require('../core/connect')
+const { runWithoutAsyncContext } = require('../util/async-context')
 const { setupConnectTimeout, getServerName } = require('../core/util')
 const { debuglog } = require('node:util')
 
@@ -254,7 +255,9 @@ class Socks5ProxyAgent extends DispatcherBase {
                   tls = require('node:tls')
                 }
                 debug('upgrading to TLS')
-                finalSocket = tls.connect({
+                const { checkServerIdentity, pskCallback } = this[kRequestTls]
+                const connectSocket = checkServerIdentity || pskCallback ? (fn, opts) => fn(opts) : runWithoutAsyncContext
+                finalSocket = connectSocket(tls.connect, {
                   ...this[kRequestTls],
                   socket,
                   servername: this[kRequestTls]?.servername || targetHost

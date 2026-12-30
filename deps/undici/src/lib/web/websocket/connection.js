@@ -9,12 +9,16 @@ const { getDecodeSplit } = require('../fetch/util')
 const { WebsocketFrameSend } = require('./frame')
 const assert = require('node:assert')
 const { runtimeFeatures } = require('../../util/runtime-features')
+const { bindAsyncContext } = require('../../util/async-context')
 
 const crypto = runtimeFeatures.has('crypto')
   ? require('node:crypto')
   : null
 
 let warningEmitted = false
+
+// Not inline: a function created next to the bound listeners would keep them, and the context, alive.
+function noop () {}
 
 /**
  * @see https://websockets.spec.whatwg.org/#concept-websocket-establish
@@ -217,9 +221,20 @@ function establishWebSocketConnection (url, protocols, client, handler, options)
         response.socket.allowHalfOpen = false
       }
 
-      response.socket.on('data', handler.onSocketData)
-      response.socket.on('close', handler.onSocketClose)
-      response.socket.on('error', handler.onSocketError)
+      // The socket has no async context. Run the event handlers of the
+      // WebSocket in the context it was created in.
+      const onSocketData = bindAsyncContext(handler.onSocketData)
+      const onSocketError = bindAsyncContext(handler.onSocketError)
+      response.socket.on('data', onSocketData)
+      response.socket.on('error', onSocketError)
+      response.socket.once('close', bindAsyncContext(() => {
+        // Don't keep the context if only the closed WebSocket is still in use.
+        response.socket.off('data', onSocketData)
+        response.socket.off('error', onSocketError)
+        // A late error, for example if the socket below TLS was destroyed first, must not become uncaught.
+        response.socket.on('error', noop)
+        handler.onSocketClose()
+      }))
 
       handler.wasEverConnected = true
       handler.onConnectionEstablished(response, extensions)
