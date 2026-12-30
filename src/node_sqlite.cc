@@ -1934,11 +1934,14 @@ void Database::ReleaseModule(std::unique_ptr<VirtualTableModule> mod) {
   released_modules_.push_back(std::move(mod));
   // The handle is empty when this database is being garbage collected. The
   // modules are deleted together with it then.
-  if (released_modules_.size() > 1 || persistent().IsEmpty()) return;
+  if (release_scheduled_ || persistent().IsEmpty()) return;
+  release_scheduled_ = true;
   env()->SetImmediate(
       [weak = BaseObjectWeakPtr<Database>(this)](Environment* env) {
         BaseObjectPtr<Database> db(weak.get());
-        if (db) db->DeleteReleasedModules();
+        if (!db) return;
+        db->release_scheduled_ = false;
+        db->DeleteReleasedModules();
       },
       CallbackFlags::kUnrefed);
 }

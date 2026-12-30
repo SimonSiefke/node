@@ -405,6 +405,7 @@ class Database : public BaseObject {
   std::unordered_set<Session*> sessions_;
   std::unordered_set<Statement*> statements_;
   std::vector<std::unique_ptr<VirtualTableModule>> released_modules_;
+  bool release_scheduled_ = false;
   // Weak ref: BindingData is the sole owner of Channels, so a strong ref here
   // would outlive the binding that backs it during environment cleanup.
   BaseObjectWeakPtr<diagnostics_channel::Channel> trace_channel_;

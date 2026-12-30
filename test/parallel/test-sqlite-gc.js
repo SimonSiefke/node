@@ -75,12 +75,20 @@ test('keeps callbacks while the database is in use', () => {
   assert.strictEqual(store.get`SELECT 2 AS value`.value, 2);
 });
 
-test('keeps the database while a statement or an iterator is in use', () => {
+test('keeps the database while an object that belongs to it is in use', () => {
   const statement = new Database(':memory:').prepare('SELECT 1 AS value');
   const iterator = new Database(':memory:').prepare('SELECT 1 AS value').iterate();
+  const session = (() => {
+    const db = new Database(':memory:');
+    db.exec('CREATE TABLE t (a INTEGER PRIMARY KEY)');
+    const result = db.createSession();
+    db.exec('INSERT INTO t VALUES (1)');
+    return result;
+  })();
   for (let i = 0; i < 5; i++) globalThis.gc();
   assert.strictEqual(statement.get().value, 1);
   assert.strictEqual(iterator.next().value.value, 1);
+  assert.notStrictEqual(session.changeset().length, 0);
 });
 
 for (const query of [
@@ -169,7 +177,8 @@ for (const method of ['close', 'deserialize']) {
           yield [1];
           yield [2];
         } finally {
-          // The first one collects the iterator, the second one the statement.
+          // Twice, in case the statement is only released after its iterator was
+          // collected.
           globalThis.gc();
           globalThis.gc();
           closed++;
