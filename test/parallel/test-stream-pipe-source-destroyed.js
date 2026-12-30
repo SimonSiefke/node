@@ -4,6 +4,7 @@ const common = require('../common');
 const assert = require('assert');
 const net = require('net');
 const { PassThrough, Readable, Stream, Writable } = require('stream');
+const { inspect } = require('util');
 
 const events = ['close', 'drain', 'error', 'finish', 'unpipe'];
 const count = (stream) => events.map((event) => stream.listenerCount(event));
@@ -209,6 +210,47 @@ for (const others of [0, 1]) {
       }));
     }));
   }));
+}
+
+// `unpipe()` removes all listeners of a source that waits for 'drain'.
+{
+  const src = new Readable({ read() {} });
+  const dest = new PassThrough({ highWaterMark: 1 });
+  const before = count(dest);
+  src.pipe(dest);
+  src.push('abc');
+  setImmediate(common.mustCall(() => {
+    assert.strictEqual(dest.listenerCount('drain'), 1);
+    src.unpipe(dest);
+    assert.deepStrictEqual(count(dest), before);
+  }));
+}
+
+// Without its 'unpipe' listener, a destination still gets data after `unpipe()`.
+{
+  const src = new Readable({ read() {} });
+  const dest = new PassThrough({ highWaterMark: 1 });
+  src.pipe(dest);
+  dest.removeAllListeners('unpipe');
+  reuse(src, common.mustCall(() => {
+    src.unpipe(dest);
+    src.resume();
+  }), common.mustCall(() => {
+    assert.strictEqual(dest.writableNeedDrain, true);
+    let data = '';
+    dest.on('data', (chunk) => { data += chunk; });
+    dest.on('end', common.mustCall(() => assert.strictEqual(data, 'ab')));
+    src.push('b');
+    src.push(null);
+  }));
+}
+
+// Every stream of a chain is only shown once.
+{
+  const streams = Array.from({ length: 8 }, () => new PassThrough());
+  for (let i = 1; i < streams.length; i++) streams[i - 1].pipe(streams[i]);
+  const text = inspect(streams[0], { depth: null });
+  assert.strictEqual(text.split('awaitDrainWriters:').length - 1, streams.length);
 }
 
 // A source that was paused stays paused.
