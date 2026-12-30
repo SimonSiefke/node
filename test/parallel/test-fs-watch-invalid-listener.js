@@ -1,6 +1,6 @@
 'use strict';
 
-// watch() should not leave a watcher open when it throws.
+// watch() should not leave a watcher open when the listener is invalid.
 
 require('../common');
 const assert = require('assert');
