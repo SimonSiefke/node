@@ -29,6 +29,8 @@ function test({ disconnect }) {
       assert.strictEqual(sockets[2].destroyed, false);
       sockets[2].destroy();
     }));
+    // A message without a socket and callback is queued too.
+    child.send('queued');
     if (disconnect) child.disconnect();
   }, 3));
 
