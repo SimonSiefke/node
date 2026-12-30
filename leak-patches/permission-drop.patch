@@ -1,0 +1,113 @@
+diff --git a/src/inspector/main_thread_interface.cc b/src/inspector/main_thread_interface.cc
+index d4822598e17b..1f62d951caac 100644
+--- a/src/inspector/main_thread_interface.cc
++++ b/src/inspector/main_thread_interface.cc
+@@ -141,12 +141,14 @@ class MainThreadSessionState {
+ 
+   void Connect(std::unique_ptr<InspectorSessionDelegate> delegate) {
+     Agent* agent = thread_->inspector_agent();
+-    if (agent != nullptr)
+-      session_ = agent->Connect(std::move(delegate), prevent_shutdown_);
++    if (agent == nullptr) return;
++    // A debugger can connect after the permission was dropped.
++    if (!agent->HasPermission("Connect")) return;
++    session_ = agent->Connect(std::move(delegate), prevent_shutdown_);
+   }
+ 
+   void Dispatch(std::unique_ptr<StringBuffer> message) {
+-    session_->Dispatch(message->string());
++    if (session_) session_->Dispatch(message->string());
+   }
+ 
+  private:
+diff --git a/src/inspector_agent.cc b/src/inspector_agent.cc
+index 33721278b39a..5f18eb8ec4f8 100644
+--- a/src/inspector_agent.cc
++++ b/src/inspector_agent.cc
+@@ -951,7 +951,8 @@ bool Agent::Start(const std::string& path,
+              uv_async_init(parent_env_->event_loop(),
+                            start_io_thread_async_,
+                            [](uv_async_t* handle) {
+-                             static_cast<Agent*>(handle->data)->StartIoThread();
++                             static_cast<Agent*>(handle->data)
++                                 ->StartRequestedIoThread();
+                            }));
+     uv_unref(reinterpret_cast<uv_handle_t*>(start_io_thread_async_));
+     {
+@@ -979,6 +980,19 @@ bool Agent::Start(const std::string& path,
+   return true;
+ }
+ 
++bool Agent::HasPermission(std::string_view resource) {
++  permission::Permission* permission = parent_env_->permission();
++  // With --permission-audit, the denial is published by the check that throws
++  // otherwise.
++  return permission->warning_only() ||
++         permission->is_granted(
++             parent_env_, permission::PermissionScope::kInspector, resource);
++}
++
++void Agent::StartRequestedIoThread() {
++  if (io_ == nullptr && HasPermission("StartIoThread")) StartIoThread();
++}
++
+ bool Agent::StartIoThread() {
+   if (io_ != nullptr)
+     return true;
+@@ -1132,9 +1146,8 @@ void Agent::ToggleNetworkTracking(Isolate* isolate, Local<Function> fn) {
+ }
+ 
+ void Agent::WaitForDisconnect() {
+-  THROW_IF_INSUFFICIENT_PERMISSIONS(parent_env_,
+-                                    permission::PermissionScope::kInspector,
+-                                    "WaitForDisconnect");
++  // This is part of the shutdown of the inspector, so it is also needed when
++  // the permission to use the inspector was dropped.
+   if (!parent_env_->should_create_inspector() && !client_) {
+     ThrowUninitializedInspectorError(parent_env_);
+     return;
+@@ -1283,7 +1296,7 @@ void Agent::RequestIoThreadStart() {
+     return;
+   }
+   parent_env_->RequestInterrupt([this](Environment*) {
+-    StartIoThread();
++    StartRequestedIoThread();
+   });
+   uv_async_send(start_io_thread_async_);
+ }
+@@ -1372,10 +1385,8 @@ void Agent::StopIfWaitingForConnect() {
+ }
+ 
+ std::shared_ptr<WorkerManager> Agent::GetWorkerManager() {
+-  THROW_IF_INSUFFICIENT_PERMISSIONS(parent_env_,
+-                                    permission::PermissionScope::kInspector,
+-                                    "GetWorkerManager",
+-                                    std::unique_ptr<WorkerManager>{});
++  // This is used when a worker starts or ends. The permission was checked when
++  // the worker was created.
+   if (!parent_env_->should_create_inspector() && !client_) {
+     ThrowUninitializedInspectorError(parent_env_);
+     return std::unique_ptr<WorkerManager>{};
+diff --git a/src/inspector_agent.h b/src/inspector_agent.h
+index e8760287e7af..7584826a50ce 100644
+--- a/src/inspector_agent.h
++++ b/src/inspector_agent.h
+@@ -118,6 +118,10 @@ class Agent {
+ 
+   std::string GetWsUrl() const;
+ 
++  // For requests that don't come from JavaScript, where an exception can't be
++  // handled. A denial is only published.
++  bool HasPermission(std::string_view resource);
++
+   // Can only be called from the main thread.
+   bool StartIoThread();
+ 
+@@ -136,6 +140,7 @@ class Agent {
+   std::shared_ptr<NetworkResourceManager> GetNetworkResourceManager();
+ 
+  private:
++  void StartRequestedIoThread();
+   void SyncAsyncHookState();
+   void ToggleNetworkTracking(v8::Isolate* isolate, v8::Local<v8::Function> fn);
+ 

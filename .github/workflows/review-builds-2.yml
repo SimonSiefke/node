@@ -8,7 +8,7 @@ on:
     branches: [ci/review-builds-2]
 
 env:
-  FIXES: snapshot-progress
+  FIXES: permission-drop
   MODULES_PATH: /tmp/node-builtin-modules-path/xxxxxxxxxxxxxxxxxxxx
   CLANG_VERSION: '19'
   RUSTC_VERSION: '1.88'
