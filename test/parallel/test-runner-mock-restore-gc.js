@@ -28,6 +28,8 @@ for (const [name, run] of Object.entries(cases)) {
 }
 
 test('reset() does not touch a mock that was already restored', () => {
+  // restoreAll() only keeps the mocks associated while it runs.
+  mock.restoreAll();
   const object = { method: () => 1 };
   mock.method(object, 'method', () => 2).mock.restore();
   object.method = () => 3;
@@ -84,5 +86,29 @@ test('restoreAll() restores a mock that is created while it runs', () => {
   createMock = true;
   mock.restoreAll();
   assert.strictEqual(other.method(), 1);
+  mock.reset();
+});
+
+test('restoreAll() keeps the mocks associated when it is called again while it runs', () => {
+  const second = { method: () => 1 };
+  const original = second.method;
+  let restoreAgain = false;
+  const first = new Proxy({ method() {} }, {
+    defineProperty(target, key, descriptor) {
+      if (restoreAgain) {
+        restoreAgain = false;
+        mock.restoreAll();
+      }
+      return Reflect.defineProperty(target, key, descriptor);
+    },
+  });
+  mock.method(first, 'method');
+  const method = mock.method(second, 'method', () => 2);
+  restoreAgain = true;
+  mock.restoreAll();
+
+  second.method = method;
+  mock.restoreAll();
+  assert.strictEqual(second.method, original);
   mock.reset();
 });
