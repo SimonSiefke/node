@@ -4,19 +4,22 @@
 // worker must fail and not the whole process.
 
 const common = require('../common');
-const assert = require('assert');
-const { Worker } = require('worker_threads');
+const { spawnSyncAndAssert } = require('../common/child_process');
 
-const codes = new Set();
-
-async function test(stackSizeMb) {
-  const worker = new Worker('', { eval: true, resourceLimits: { stackSizeMb } });
-  // The error is optional, because some sizes can be large enough.
-  worker.on('error', ({ code }) => codes.add(code));
-  await new Promise((resolve) => worker.on('exit', resolve));
+if (common.isDebug) {
+  common.skip('V8 checks the stack limit more strictly in debug builds');
 }
 
-Promise.all([0.05, 0.1, 0.15, 0.2, 0.3, 0.5].map(test))
-  .then(common.mustCall(() => {
-    assert.ok(codes.has('ERR_WORKER_INIT_FAILED'), [...codes].join());
-  }));
+const script = `
+  const { Worker } = require('worker_threads');
+  const worker = new Worker('', { eval: true, resourceLimits: { stackSizeMb: 0.1 } });
+  worker.on('error', ({ code }) => console.log(code));
+  worker.on('exit', (code) => console.log('exit', code > 0));
+`;
+
+// The environment is created in a different way without the snapshot.
+for (const flags of [[], ['--no-worker-snapshot']]) {
+  spawnSyncAndAssert(process.execPath, [...flags, '-e', script], {
+    stdout: 'ERR_WORKER_INIT_FAILED\nexit true\n',
+  });
+}
