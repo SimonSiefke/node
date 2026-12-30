@@ -1,0 +1,57 @@
+diff --git a/src/api/environment.cc b/src/api/environment.cc
+index 265ef37cd405..a1aa7079a037 100644
+--- a/src/api/environment.cc
++++ b/src/api/environment.cc
+@@ -17,6 +17,7 @@
+ #include "node_snapshot_builder.h"
+ #include "node_v8_platform-inl.h"
+ #include "node_wasm_web_api.h"
++#include "node_worker.h"
+ #include "uv.h"
+ #ifdef NODE_ENABLE_VTUNE_PROFILING
+ #include "../deps/v8/third_party/vtune/v8-vtune.h"
+@@ -465,6 +466,17 @@ Environment* CreateEnvironment(
+                                      thread_name);
+   CHECK_NOT_NULL(env);
+ 
++  if (for_worker) {
++    // The worker replaces this when the Environment was created. If there is an
++    // exception before that, for example because the stack is too small, the
++    // default handler would exit the whole process.
++    env->set_process_exit_handler([](Environment* env, ExitCode exit_code) {
++      env->worker_context()->Exit(exit_code,
++                                  "ERR_WORKER_INIT_FAILED",
++                                  "Failed to create the environment");
++    });
++  }
++
+   if (use_snapshot) {
+     context = Context::FromSnapshot(isolate,
+                                     SnapshotData::kNodeMainContextIndex,
+diff --git a/src/node_realm.cc b/src/node_realm.cc
+index 167264f797fc..fed9bdca7cd3 100644
+--- a/src/node_realm.cc
++++ b/src/node_realm.cc
+@@ -192,6 +192,9 @@ MaybeLocal<Value> Realm::RunBootstrapping() {
+ 
+   CHECK(!has_run_bootstrapping_code());
+ 
++  // CreateProperties() failed. The exit handler of a worker returns.
++  if (process_object().IsEmpty()) return MaybeLocal<Value>();
++
+   Local<Value> result;
+   if (!ExecuteBootstrapper("internal/bootstrap/realm").ToLocal(&result) ||
+       !BootstrapRealm().ToLocal(&result)) {
+diff --git a/src/node_worker.cc b/src/node_worker.cc
+index 416a9e0cfcfa..6a295a2738e6 100644
+--- a/src/node_worker.cc
++++ b/src/node_worker.cc
+@@ -1392,6 +1392,8 @@ void Worker::Exit(ExitCode code,
+   if (error_code != nullptr) {
+     custom_error_ = error_code;
+     custom_error_str_ = error_message;
++    // env_ is not set yet if the worker fails to start.
++    exit_code_ = code;
+   }
+ 
+   if (env_ != nullptr) {
