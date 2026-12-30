@@ -131,3 +131,21 @@ for (const [name, run] of Object.entries(weaklyHeld)) {
     assert.strictEqual(calls, 10);
   });
 }
+
+test('releases a composite signal when a stream/iter pipeline is done', async () => {
+  const controller = new AbortController();
+  const refs = [];
+  const transform = (chunk, { signal }) => {
+    if (chunk === null) return chunk;
+    const composite = AbortSignal.any([signal]);
+    composite.addEventListener('abort', () => {});
+    refs.push(new WeakRef(composite));
+    return chunk;
+  };
+  for (let i = 0; i < 10; i++) {
+    for await (const _ of pull(from('a'), transform, { signal: controller.signal }));
+  }
+  assert.strictEqual(refs.length, 10);
+  await gcUntil('stream/iter', () => refs.filter((ref) => ref.deref()).length <= 1);
+  controller.abort();
+});
