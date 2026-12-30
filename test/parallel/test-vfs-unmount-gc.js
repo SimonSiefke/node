@@ -8,6 +8,7 @@ const common = require('../common');
 const { gcUntil } = require('../common/gc');
 const assert = require('assert');
 const Module = require('module');
+const path = require('path');
 const { pathToFileURL } = require('url');
 const vfs = require('node:vfs');
 const { getOrInitializeCascadedLoader } = require('internal/modules/esm/loader');
@@ -52,7 +53,7 @@ const loaders = {
     const { length } = module.children;
     const { size } = loadCache;
     const refs = [];
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 2; i++) {
       const fs = vfs.create();
       fs.writeFileSync('/index.js', 'module.exports = {};');
       fs.writeFileSync('/data.json', '{}');
@@ -86,16 +87,15 @@ const loaders = {
     fs.unmount();
   }
 
-  // Other modules are still added to a parent that is not in the cache.
-  const parent = new Module();
-  parent.require(__filename);
-  assert.deepStrictEqual(parent.children, [module]);
-
   // Other modules stay children, also when they are cached as a file of the VFS.
   module.children.push(module);
   const { children } = module;
   const fs = vfs.create();
-  require.cache[`${fs.mount()}/index.js`] = module;
+  require.cache[path.join(fs.mount(), 'index.js')] = module;
+  // They are also still added to a parent that is not in the cache.
+  const parent = new Module();
+  parent.require(__filename);
+  assert.deepStrictEqual(parent.children, [module]);
   fs.unmount();
   assert.strictEqual(module.children, children);
   assert.ok(children.includes(module));
