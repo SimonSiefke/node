@@ -33,5 +33,24 @@ const count = 10;
     await startAndAbort();
   }
   assert.strictEqual(shared.consumerCount, 1);
-  await gcUntil('consumers are released', () => released >= count - 1);
+  await gcUntil('consumers are released', () => released === count);
+})().then(common.mustCall());
+
+// A consumer that stops does not affect another one that waits for the source.
+(async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  const shared = share((async function* () {
+    yield 'a';
+    await promise;
+    yield 'b';
+  })());
+  const [stopped, waiting] = [shared.pull(), shared.pull()].map((pull) => pull[Symbol.asyncIterator]());
+  await stopped.next();
+  await waiting.next();
+  const read = waiting.next();
+  await new Promise(setImmediate);
+  await stopped.return();
+  resolve();
+  const { value: [chunk] } = await read;
+  assert.strictEqual(Buffer.from(chunk).toString(), 'b');
 })().then(common.mustCall());
