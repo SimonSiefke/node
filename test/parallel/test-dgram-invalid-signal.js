@@ -1,6 +1,7 @@
 'use strict';
 
-// createSocket() should not leave an open handle behind when it throws.
+// createSocket() should not leave an open handle behind when the signal is
+// invalid.
 
 require('../common');
 const assert = require('assert');
