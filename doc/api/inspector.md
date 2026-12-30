@@ -349,9 +349,11 @@ to the run-time events.
 
 If `reportProgress` is set to `true` when sending a
 `HeapProfiler.takeHeapSnapshot` or `HeapProfiler.stopTrackingHeapObjects`
-command to V8, the `HeapProfiler.reportHeapSnapshotProgress` notifications are
-emitted after the snapshot was created, because no JavaScript can run while V8
-iterates over the heap.
+command to V8 in a session connected with [`session.connect()`][], the
+`HeapProfiler.reportHeapSnapshotProgress` notifications are emitted after the
+snapshot was created, because no JavaScript can run on the same thread while V8
+iterates over the heap. Use [`session.connectToMainThread()`][] in a worker to
+receive them while the snapshot is being created.
 
 #### Example usage
 

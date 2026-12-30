@@ -10,9 +10,9 @@
 #include "node_watchdog.h"
 #include "util-inl.h"
 #include "v8-inspector.h"
+#include "v8-profiler.h"
 #include "v8.h"
 
-#include <algorithm>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -105,7 +105,8 @@ class JSBindingsConnection : public BaseObject {
     // The progress of a heap snapshot is reported while V8 iterates over the
     // heap. Calling JavaScript would modify the heap, so deliver the progress
     // together with the next message, which is sent when V8 is done.
-    const bool in_heap_snapshot = IsHeapSnapshotProgress(message);
+    const bool in_heap_snapshot =
+        env()->isolate()->GetHeapProfiler()->IsTakingSnapshot();
     if (has_pending_progress_ && !in_heap_snapshot && !in_gc_ && !delivering_) {
       FlushPendingMessages();
     }
@@ -128,18 +129,6 @@ class JSBindingsConnection : public BaseObject {
     if (!ToV8Value(env()->context(), message, isolate).ToLocal(&argument))
       return;
     OnMessage(argument);
-  }
-
-  static bool IsHeapSnapshotProgress(const v8_inspector::StringView& message) {
-    static constexpr std::string_view kPrefix =
-        "{\"method\":\"HeapProfiler.reportHeapSnapshotProgress\"";
-    if (message.length() < kPrefix.size()) return false;
-    return message.is8Bit() ? std::equal(kPrefix.begin(),
-                                         kPrefix.end(),
-                                         message.characters8())
-                            : std::equal(kPrefix.begin(),
-                                         kPrefix.end(),
-                                         message.characters16());
   }
 
   void OnMessage(Local<Value> value) {
