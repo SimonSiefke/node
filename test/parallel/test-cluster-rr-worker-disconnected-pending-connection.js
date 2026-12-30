@@ -74,7 +74,7 @@ async function testDisconnectInExitListener() {
 
   worker.on('exit', common.mustCall(() => {
     // Some platforms can report the exit before the end of the channel.
-    if (worker.isConnected()) return otherWorker.disconnect();
+    if (worker.isConnected()) return worker.once('disconnect', () => otherWorker.disconnect());
     // The callback has to wait for the other worker.
     cluster.disconnect(common.mustCall(() => assert(otherWorker.isDead())));
   }));
