@@ -192,6 +192,9 @@ MaybeLocal<Value> Realm::RunBootstrapping() {
 
   CHECK(!has_run_bootstrapping_code());
 
+  // CreateProperties() failed. The exit handler of a worker returns.
+  if (process_object().IsEmpty()) return MaybeLocal<Value>();
+
   Local<Value> result;
   if (!ExecuteBootstrapper("internal/bootstrap/realm").ToLocal(&result) ||
       !BootstrapRealm().ToLocal(&result)) {

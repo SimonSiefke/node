@@ -1392,6 +1392,8 @@ void Worker::Exit(ExitCode code,
   if (error_code != nullptr) {
     custom_error_ = error_code;
     custom_error_str_ = error_message;
+    // env_ is not set yet if the worker fails to start.
+    exit_code_ = code;
   }
 
   if (env_ != nullptr) {
