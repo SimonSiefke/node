@@ -156,27 +156,28 @@ testLocked(generate(), readLater, new TransformStream(), lock(new TransformStrea
 testLocked(generate, passThrough, readLater, passThrough, new PassThrough(),
            lock(new TransformStream()).writable);
 
-// The function starts immediately and returns a stream.
-testLocked(generate, common.mustCall((source) => {
-  readLater(source).next().then(common.mustCall());
-  return new PassThrough();
-}), lock(new TransformStream()).writable);
-
-// The function starts immediately and returns an iterable or a web stream.
-function readAhead(source) {
-  const iterator = readLater(source);
-  const first = iterator.next();
-  return (async function*() {
-    yield (await first).value;
-    yield* iterator;
-  })();
+// The function starts to read immediately and returns something else.
+function readAhead(returned) {
+  return common.mustCall((source) => {
+    readLater(source).next().then(common.mustCall());
+    return returned;
+  });
 }
-testLocked(generate, readAhead, lock(new TransformStream()).writable);
-testLocked(generate(), readLater, readAhead, passThrough, lock(new TransformStream()).writable);
-testLocked(generate, common.mustCall((source) => {
-  readLater(source).next().then(common.mustCall());
-  return new ReadableStream();
-}), lock(new TransformStream()).writable);
+testLocked(generate, readAhead(new PassThrough()), lock(new TransformStream()).writable);
+testLocked(generate, readAhead(new ReadableStream()), lock(new TransformStream()).writable);
+testLocked(generate, readAhead(generate()), lock(new TransformStream()).writable);
+testLocked(generate(), readLater, readAhead(generate()), passThrough, lock(new TransformStream()).writable);
+
+// The function returns its source.
+testLocked(createSource(), (source) => source, lock(new TransformStream()).writable);
+testLocked(createWebSource(), (source) => source, lock(new TransformStream()).writable);
+{
+  const emitter = new EventEmitter();
+  pipeline(on(emitter, 'data'), (source) => source, lock(new TransformStream()).writable, common.mustCall((err) => {
+    assert.throws(() => { throw err; }, isLockedError);
+    assert.strictEqual(emitter.listenerCount('data'), 0);
+  }));
+}
 
 // A stream in the middle is locked.
 testLocked(createSource(), lock(new TransformStream()), new PassThrough());
@@ -193,6 +194,12 @@ for (const stream of [
     return assert.rejects(source.getReader().read(), isLockedError).then(common.mustCall());
   }));
 }
+
+// It can also use a reader for bytes.
+testLocked(createSource(), lock(new TransformStream()), common.mustCall((source) => {
+  const reader = source.getReader({ mode: 'byob' });
+  return assert.rejects(reader.read(new Uint8Array(1)), isLockedError).then(common.mustCall());
+}));
 
 // A function that starts to read later gets the error too.
 for (const stages of [[], [new TransformStream()]]) {
@@ -250,8 +257,9 @@ for (const readableType of [undefined, 'bytes']) {
 {
   const stream = new TransformStream();
   const writer = stream.writable.getWriter();
-  pipeline(createSource(), stream, common.mustCall((err) => {
+  const returned = pipeline(createSource(), stream, common.mustCall((err) => {
     assert.throws(() => { throw err; }, isLockedError);
+    assert.strictEqual(returned, stream);
     setImmediate(common.mustCall(() => {
       writer.write('a').then(common.mustCall());
       stream.readable.getReader().read().then(common.mustCall(({ value }) => {
@@ -396,5 +404,5 @@ process.on('exit', () => {
   ]);
   // A source that is already being read is canceled without a reason.
   assert.strictEqual(reasons.filter((reason) => reason === undefined).length, 1);
-  assert.strictEqual(reasons.filter((reason) => reason?.code === 'ERR_INVALID_STATE').length, 10);
+  assert.strictEqual(reasons.filter((reason) => reason?.code === 'ERR_INVALID_STATE').length, 11);
 });
