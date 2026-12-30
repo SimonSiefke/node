@@ -1,16 +1,15 @@
 diff --git a/src/inspector/main_thread_interface.cc b/src/inspector/main_thread_interface.cc
-index d4822598e17b..1f62d951caac 100644
+index d4822598e17b..8647b903446d 100644
 --- a/src/inspector/main_thread_interface.cc
 +++ b/src/inspector/main_thread_interface.cc
-@@ -141,12 +141,14 @@ class MainThreadSessionState {
+@@ -141,12 +141,13 @@ class MainThreadSessionState {
  
    void Connect(std::unique_ptr<InspectorSessionDelegate> delegate) {
      Agent* agent = thread_->inspector_agent();
 -    if (agent != nullptr)
 -      session_ = agent->Connect(std::move(delegate), prevent_shutdown_);
-+    if (agent == nullptr) return;
 +    // A debugger can connect after the permission was dropped.
-+    if (!agent->HasPermission("Connect")) return;
++    if (agent == nullptr || !agent->HasPermission()) return;
 +    session_ = agent->Connect(std::move(delegate), prevent_shutdown_);
    }
  
@@ -21,7 +20,7 @@ index d4822598e17b..1f62d951caac 100644
  
   private:
 diff --git a/src/inspector_agent.cc b/src/inspector_agent.cc
-index 33721278b39a..5f18eb8ec4f8 100644
+index 33721278b39a..7b522641b892 100644
 --- a/src/inspector_agent.cc
 +++ b/src/inspector_agent.cc
 @@ -951,7 +951,8 @@ bool Agent::Start(const std::string& path,
@@ -38,17 +37,17 @@ index 33721278b39a..5f18eb8ec4f8 100644
    return true;
  }
  
-+bool Agent::HasPermission(std::string_view resource) {
++bool Agent::HasPermission() const {
 +  permission::Permission* permission = parent_env_->permission();
-+  // With --permission-audit, the denial is published by the check that throws
-+  // otherwise.
++  // V8 may not allow JavaScript here, so check without publishing to the
++  // diagnostics channel.
 +  return permission->warning_only() ||
-+         permission->is_granted(
-+             parent_env_, permission::PermissionScope::kInspector, resource);
++         permission->is_granted_quiet(parent_env_,
++                                      permission::PermissionScope::kInspector);
 +}
 +
 +void Agent::StartRequestedIoThread() {
-+  if (io_ == nullptr && HasPermission("StartIoThread")) StartIoThread();
++  if (HasPermission()) StartIoThread();
 +}
 +
  bool Agent::StartIoThread() {
@@ -89,7 +88,7 @@ index 33721278b39a..5f18eb8ec4f8 100644
      ThrowUninitializedInspectorError(parent_env_);
      return std::unique_ptr<WorkerManager>{};
 diff --git a/src/inspector_agent.h b/src/inspector_agent.h
-index e8760287e7af..7584826a50ce 100644
+index e8760287e7af..d289af180df7 100644
 --- a/src/inspector_agent.h
 +++ b/src/inspector_agent.h
 @@ -118,6 +118,10 @@ class Agent {
@@ -97,8 +96,8 @@ index e8760287e7af..7584826a50ce 100644
    std::string GetWsUrl() const;
  
 +  // For requests that don't come from JavaScript, where an exception can't be
-+  // handled. A denial is only published.
-+  bool HasPermission(std::string_view resource);
++  // handled.
++  bool HasPermission() const;
 +
    // Can only be called from the main thread.
    bool StartIoThread();
@@ -111,3 +110,20 @@ index e8760287e7af..7584826a50ce 100644
    void SyncAsyncHookState();
    void ToggleNetworkTracking(v8::Isolate* isolate, v8::Local<v8::Function> fn);
  
+diff --git a/src/permission/permission.h b/src/permission/permission.h
+index 6b56e4be02e7..b50b47655a54 100644
+--- a/src/permission/permission.h
++++ b/src/permission/permission.h
+@@ -101,9 +101,9 @@ class Permission {
+   }
+ 
+   // The check alone, without the diagnostics channel message a denial
+-  // publishes: for threads other than the one that owns `env`, which
+-  // report their denials from that thread with PublishDenied(). Only the
+-  // file system scopes may be checked this way.
++  // publishes: for code that can't run JavaScript, and for threads other than
++  // the one that owns `env`, which report their denials from that thread with
++  // PublishDenied(). Other threads may only check the file system scopes.
+   bool is_granted_quiet(Environment* env,
+                         PermissionScope permission,
+                         std::string_view res = "") const;
