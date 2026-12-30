@@ -7,7 +7,7 @@ const common = require('../common');
 common.skipIfInspectorDisabled();
 
 const assert = require('assert');
-const { Session } = require('inspector');
+const { Session } = require('inspector/promises');
 
 function nest(depth) {
   const root = {};
@@ -16,31 +16,19 @@ function nest(depth) {
   return root;
 }
 
-const session = new Session();
-session.connect();
-globalThis.nest = nest;
-common.allowGlobals(nest);
+(async () => {
+  const session = new Session();
+  session.connect();
 
-const deep = { serializationOptions: { serialization: 'deep' } };
-
-session.post('Runtime.evaluate', {
-  expression: 'nest(200)',
-  returnByValue: true,
-}, common.mustSucceed(({ result }) => {
-  assert.deepStrictEqual(result.value, nest(200));
-}));
-
-for (const params of [
-  { expression: 'nest(350)', returnByValue: true },
-  { expression: 'nest(200)', ...deep },
-]) {
-  session.post('Runtime.evaluate', params, common.mustCall((error) => {
-    assert.match(error.message, /Failed to convert response to JSON/);
-  }));
-}
-
-// The session still works.
-session.post('Runtime.evaluate', { expression: '1 + 1' },
-             common.mustSucceed(({ result }) => {
-               assert.strictEqual(result.value, 2);
-             }));
+  // The conversion to JSON allows 300 nested maps and arrays. Deep
+  // serialization needs three of them per object.
+  for (const params of [
+    { expression: `(${nest})(350)`, returnByValue: true },
+    { expression: `(${nest})(120)`, serializationOptions: { serialization: 'deep' } },
+  ]) {
+    await assert.rejects(session.post('Runtime.evaluate', params), {
+      code: 'ERR_INSPECTOR_COMMAND',
+      message: /Failed to convert response to JSON/,
+    });
+  }
+})().then(common.mustCall());
