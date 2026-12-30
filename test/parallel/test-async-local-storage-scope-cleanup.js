@@ -49,6 +49,18 @@ const frame = AsyncContextFrame.current();
   AsyncContextFrame.set(frame);
 }
 
+// A storage that is disabled in the scope stays disabled.
+{
+  const a = new AsyncLocalStorage();
+  const b = new AsyncLocalStorage();
+  b.enterWith(2);
+  const scope = a.withScope(1);
+  b.disable();
+  scope.dispose();
+  assert.deepStrictEqual([a.getStore(), b.getStore()], [undefined, undefined]);
+  AsyncContextFrame.set(frame);
+}
+
 {
   const storage = new AsyncLocalStorage();
   const channel = dc.channel('test');
