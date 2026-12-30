@@ -17,7 +17,8 @@ const stderr = fs.openSync(__filename);
 const wasi = new WASI({ version: 'preview1', stdin, stdout, stderr, preopens: { '/a': __dirname } });
 wasi.finalizeBindings({ exports: {} }, { memory: new WebAssembly.Memory({ initial: 1 }) });
 
-// Close stdout, and replace stderr like freopen() does.
+// Close stdin and stdout, and replace stderr like freopen() does.
+assert.strictEqual(wasi.wasiImport.fd_close(0), 0);
 assert.strictEqual(wasi.wasiImport.fd_close(1), 0);
 assert.notStrictEqual(wasi.wasiImport.fd_close(1), 0);
 assert.strictEqual(wasi.wasiImport.fd_renumber(3, 2), 0);

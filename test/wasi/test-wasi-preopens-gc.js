@@ -45,6 +45,6 @@ const getNextFds = () => {
   }
   assert.notStrictEqual(getNextFds(), nextFds);
   await gcUntil('descriptors', () => getNextFds() === nextFds);
-  fs.fstatSync(stdin);
+  // This throws if the descriptor is already closed.
   fs.closeSync(stdin);
 })().then(common.mustCall());

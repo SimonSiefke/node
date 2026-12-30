@@ -182,6 +182,9 @@ changes:
     supported versions are `unstable` and `preview1`. This option is
     mandatory.
 
+`WASI` never closes the file descriptors that are passed as `stdin`, `stdout`,
+and `stderr`, not even when the WebAssembly application closes them.
+
 ### `wasi.getImportObject()`
 
 <!-- YAML
