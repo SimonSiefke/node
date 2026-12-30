@@ -45,3 +45,16 @@ et.dispatchEvent(new Event('foo'));
   first.abort();
   target.dispatchEvent(new Event('foo'));
 }
+
+// This is also the case if the first listener has no signal.
+{
+  const target = new EventTarget();
+  const controller = new AbortController();
+  const listener = common.mustCall();
+  target.addEventListener('foo', listener);
+  target.addEventListener('foo', listener, { signal: controller.signal });
+  assert.strictEqual(getAbortAlgorithmCount(controller.signal), 0);
+
+  controller.abort();
+  target.dispatchEvent(new Event('foo'));
+}

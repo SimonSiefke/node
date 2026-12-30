@@ -2424,7 +2424,8 @@ changes:
     AbortSignal object's `abort()` method is called.
 
 Adds a new handler for the `type` event. Any given `listener` is added
-only once per `type` and per `capture` option value.
+only once per `type` and per `capture` option value. If it was already added,
+the other options, for example `signal`, are ignored.
 
 If the `once` option is `true`, the `listener` is removed after the
 next time a `type` event is dispatched.
