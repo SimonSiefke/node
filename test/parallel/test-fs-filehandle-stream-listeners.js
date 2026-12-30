@@ -66,9 +66,44 @@ async function closeHandleOnEnd() {
   await once(reader, 'close');
 }
 
+async function closeHandleDuringRead() {
+  const handle = await open(path, 'r+');
+  const reader = handle.createReadStream({ autoClose: false });
+  const { read } = handle;
+  handle.read = common.mustCall((...args) => {
+    reader.push(null);
+    return read.apply(handle, args);
+  });
+  reader.resume();
+  await once(reader, 'end');
+  await handle.close();
+}
+
+async function closeHandleInClose() {
+  const handle = await open(path, 'r+');
+  const reader = handle.createReadStream();
+  reader.close = () => handle.close();
+  await reader.close();
+}
+
+async function abortFailedStream() {
+  const handle = await open(path, 'r+');
+  const controller = new AbortController();
+  const options = { captureRejections: 'yes', signal: controller.signal };
+  const error = { code: 'ERR_INVALID_ARG_TYPE' };
+  assert.throws(() => handle.createReadStream(options), error);
+  assert.throws(() => handle.createWriteStream(options), error);
+  controller.abort();
+  await handle.stat();
+  await handle.close();
+}
+
 reuseHandle()
   .then(closeAutomatically)
   .then(destroyFinishedStream)
   .then(flushFinishedStream)
   .then(closeHandleOnEnd)
+  .then(closeHandleDuringRead)
+  .then(closeHandleInClose)
+  .then(abortFailedStream)
   .then(common.mustCall());
