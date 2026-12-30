@@ -20,4 +20,8 @@ function countListeners() {
     await pipeline(Readable.from(['a']), sink, { end: false });
     assert.deepStrictEqual(countListeners(), expected);
   }
+
+  // Some streams can be used again after they closed, for example a net.Socket.
+  await pipeline(Readable.from(['a']), sink);
+  assert.deepStrictEqual(countListeners(), expected);
 })().then(common.mustCall());
