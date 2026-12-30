@@ -17,6 +17,9 @@ const crypto = runtimeFeatures.has('crypto')
 
 let warningEmitted = false
 
+// Not inline: a function created next to the bound listeners would keep them, and the context, alive.
+function noop () {}
+
 /**
  * @see https://websockets.spec.whatwg.org/#concept-websocket-establish
  * @param {URL} url
@@ -228,6 +231,8 @@ function establishWebSocketConnection (url, protocols, client, handler, options)
         // Don't keep the context if only the closed WebSocket is still in use.
         response.socket.off('data', onSocketData)
         response.socket.off('error', onSocketError)
+        // A late error, for example if the socket below TLS was destroyed first, must not become uncaught.
+        response.socket.on('error', noop)
         handler.onSocketClose()
       }))
 

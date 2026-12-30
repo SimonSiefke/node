@@ -16400,6 +16400,9 @@ var require_connection = __commonJS({
     var { bindAsyncContext } = require_async_context();
     var crypto = runtimeFeatures.has("crypto") ? require("node:crypto") : null;
     var warningEmitted = false;
+    function noop() {
+    }
+    __name(noop, "noop");
     function establishWebSocketConnection(url, protocols, client, handler, options) {
       const requestURL = url;
       requestURL.protocol = url.protocol === "ws:" ? "http:" : "https:";
@@ -16492,6 +16495,7 @@ var require_connection = __commonJS({
           response.socket.once("close", bindAsyncContext(() => {
             response.socket.off("data", onSocketData);
             response.socket.off("error", onSocketError);
+            response.socket.on("error", noop);
             handler.onSocketClose();
           }));
           handler.wasEverConnected = true;
