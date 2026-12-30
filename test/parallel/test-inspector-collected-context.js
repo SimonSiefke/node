@@ -13,6 +13,9 @@ const vm = require('vm');
 
 const kContexts = 10;
 
+// Errors that are thrown in callbacks of a session only emit a warning.
+process.on('warning', common.mustNotCall());
+
 const session = new Session();
 session.connect();
 
@@ -71,9 +74,13 @@ setImmediate(common.mustCall(() => {
   other.post('Runtime.enable', common.mustSucceed());
   other.disconnect();
 
-  setTimeout(common.mustCall(() => {
-    // The contexts are still removed.
+  // The tasks that remove the contexts run before the next immediate.
+  setImmediate(common.mustCall(() => {
     assert.notStrictEqual(destroyed.size, 0);
+    created.length = 0;
+    session.post('Runtime.disable');
+    session.post('Runtime.enable');
+    assert.strictEqual(created.length, 1 + kContexts - destroyed.size);
     session.disconnect();
-  }), common.platformTimeout(50));
+  }));
 }));
