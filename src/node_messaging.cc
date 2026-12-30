@@ -1203,12 +1203,9 @@ void MessagePort::MoveToContext(const FunctionCallbackInfo<Value>& args) {
     return THROW_ERR_INVALID_ARG_TYPE(env, "Invalid context argument");
   }
 
-  std::unique_ptr<MessagePortData> data;
-  if (!port->IsDetached()) {
-    // The original port can not be used anymore.
-    port->Close();
-    data = port->Detach();
-  }
+  // The original port can not be used anymore.
+  port->Close();
+  std::unique_ptr<MessagePortData> data = port->Detach();
 
   Context::Scope context_scope(context_wrapper->context());
   MessagePort* target =

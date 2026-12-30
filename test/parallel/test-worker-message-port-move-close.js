@@ -8,15 +8,16 @@ const vm = require('vm');
 const { MessageChannel, moveMessagePortToContext } = require('worker_threads');
 
 const { port1, port2 } = new MessageChannel();
-port1.on('close', common.mustCall());
-port2.on('close', common.mustCall());
-// Keep the process alive until port2 is closed as well.
-port2.ref();
-
 const moved = moveMessagePortToContext(port1, vm.createContext());
 moved.onmessage = common.mustCall(({ data }) => {
   assert.strictEqual(data, 'message');
   moved.close();
 });
 moved.start();
-port2.postMessage('message');
+moved.unref();
+
+port1.on('close', common.mustCall(() => {
+  // The new port still works after the original one is closed.
+  moved.ref();
+  port2.postMessage('message');
+}));

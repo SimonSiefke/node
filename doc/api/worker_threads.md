@@ -397,8 +397,7 @@ added: v11.13.0
 * Returns: {MessagePort}
 
 Transfer a `MessagePort` to a different [`vm`][] Context. The original `port`
-object is rendered unusable, and the returned `MessagePort` instance
-takes its place.
+object is closed, and the returned `MessagePort` instance takes its place.
 
 The returned `MessagePort` is an object in the target context and
 inherits from its global `Object` class. Objects passed to the
