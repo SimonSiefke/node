@@ -4,7 +4,7 @@
 // A closed watcher should not keep listening to its signal.
 
 const common = require('../common');
-const { onGC } = require('../common/gc');
+const { gcUntil } = require('../common/gc');
 const vfs = require('node:vfs');
 
 const { signal } = new AbortController();
@@ -13,14 +13,11 @@ myVfs.writeFileSync('/file.txt', 'a');
 
 (async () => {
   let watcher = myVfs.promises.watch('/file.txt', { signal });
-  onGC(watcher, { ongc: common.mustCall() });
+  const ref = new WeakRef(watcher);
   await watcher.return();
   watcher = null;
 
-  // Keep the signal alive until the watcher is gone.
-  for (let i = 0; i < 5; i++) {
-    globalThis.gc();
-    await new Promise(setImmediate);
-  }
+  await gcUntil('closed watcher is collected', () => ref.deref() === undefined);
+  // The signal has to outlive the watcher, or both would be collected together.
   signal.throwIfAborted();
 })().then(common.mustCall());
